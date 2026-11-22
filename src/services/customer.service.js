@@ -28,13 +28,7 @@ class CustomerService {
       order: [['shopName', 'ASC']]
     });
 
-    return customers.map(c => {
-      const obj = c.toJSON ? c.toJSON() : { ...c };
-      if (obj.openingBalance === undefined || obj.openingBalance === null) {
-        obj.openingBalance = Math.max(0, Number(obj.totalBill || 0));
-      }
-      return obj;
-    });
+    return customers.map(c => (c.toJSON ? c.toJSON() : { ...c }));
   }
 
   /**
