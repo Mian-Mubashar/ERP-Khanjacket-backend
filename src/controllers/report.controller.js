@@ -1,4 +1,5 @@
-const { Article, Purchase, Outward, Supplier, Customer } = require('../models');
+const { Article, Purchase, Outward, Supplier } = require('../models');
+const CustomerService = require('../services/customer.service');
 const ApiResponse = require('../utils/apiResponse');
 
 class ReportController {
@@ -6,7 +7,7 @@ class ReportController {
     try {
       const articles = await Article.findAll();
       const suppliers = await Supplier.findAll();
-      const customers = await Customer.findAll();
+      const customers = await CustomerService.listCustomers({});
       const purchases = await Purchase.findAll();
       const outwardList = await Outward.findAll();
 

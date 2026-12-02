@@ -4,6 +4,202 @@ const AuditService = require('./audit.service');
 
 class CustomerService {
   /**
+   * Match an unlinked/orphan transaction's customerName cleanly to a shopName
+   */
+  static matchesShopNameClean(recordCustomerName, shopLower) {
+    if (!recordCustomerName || !shopLower) return false;
+    const recName = String(recordCustomerName).trim().toLowerCase();
+    return recName === shopLower || recName.startsWith(`${shopLower} (`);
+  }
+
+  /**
+   * Reconcile a list of customer models against actual Outward, CustomerPayment, and CustomerReturn rows.
+   * Ensures cached DB columns and API responses always match the true ledger 100%.
+   */
+  static async reconcileCustomerList(customerModels) {
+    if (!customerModels || customerModels.length === 0) return [];
+
+    const [allCustIds, allDispatches, allPayments, allReturns] = await Promise.all([
+      Customer.findAll({ attributes: ['id'], raw: true }),
+      Outward.findAll({
+        attributes: ['id', 'customerId', 'customerName', 'totalSaleAmount', 'quantity', 'isWithoutStock'],
+        raw: true
+      }),
+      CustomerPayment.findAll({
+        attributes: ['id', 'customerId', 'customerName', 'amount'],
+        raw: true
+      }),
+      CustomerReturn.findAll({
+        attributes: ['id', 'customerId', 'customerName', 'totalAmount', 'quantity'],
+        raw: true
+      })
+    ]);
+
+    const validCustomerIds = new Set(allCustIds.map(c => c.id));
+
+    const dispatchesByCust = new Map();
+    const orphanDispatches = [];
+    for (const d of allDispatches) {
+      if (d.customerId && validCustomerIds.has(d.customerId)) {
+        if (!dispatchesByCust.has(d.customerId)) dispatchesByCust.set(d.customerId, []);
+        dispatchesByCust.get(d.customerId).push(d);
+      } else {
+        orphanDispatches.push(d);
+      }
+    }
+
+    const paymentsByCust = new Map();
+    const orphanPayments = [];
+    for (const p of allPayments) {
+      if (p.customerId && validCustomerIds.has(p.customerId)) {
+        if (!paymentsByCust.has(p.customerId)) paymentsByCust.set(p.customerId, []);
+        paymentsByCust.get(p.customerId).push(p);
+      } else {
+        orphanPayments.push(p);
+      }
+    }
+
+    const returnsByCust = new Map();
+    const orphanReturns = [];
+    for (const r of allReturns) {
+      if (r.customerId && validCustomerIds.has(r.customerId)) {
+        if (!returnsByCust.has(r.customerId)) returnsByCust.set(r.customerId, []);
+        returnsByCust.get(r.customerId).push(r);
+      } else {
+        orphanReturns.push(r);
+      }
+    }
+
+    const dbSyncPromises = [];
+    const results = customerModels.map(cModel => {
+      const c = cModel.toJSON ? cModel.toJSON() : { ...cModel };
+      const shopLower = (c.shopName || '').trim().toLowerCase();
+
+      const linkedDispatches = dispatchesByCust.get(c.id) || [];
+      const matchedOrphanDispatches = orphanDispatches.filter(d =>
+        CustomerService.matchesShopNameClean(d.customerName, shopLower)
+      );
+      const custDispatches = [...linkedDispatches, ...matchedOrphanDispatches];
+
+      const linkedPayments = paymentsByCust.get(c.id) || [];
+      const matchedOrphanPayments = orphanPayments.filter(p =>
+        CustomerService.matchesShopNameClean(p.customerName, shopLower)
+      );
+      const custPayments = [...linkedPayments, ...matchedOrphanPayments];
+
+      const linkedReturns = returnsByCust.get(c.id) || [];
+      const matchedOrphanReturns = orphanReturns.filter(r =>
+        CustomerService.matchesShopNameClean(r.customerName, shopLower)
+      );
+      const custReturns = [...linkedReturns, ...matchedOrphanReturns];
+
+      const dispatchesBilled = custDispatches.reduce((s, d) => s + (Number(d.totalSaleAmount) || 0), 0);
+      const totalPaidCalc = custPayments.reduce((s, p) => s + (Number(p.amount) || 0), 0);
+      const totalReturnedCalc = custReturns.reduce((s, r) => s + (Number(r.totalAmount) || 0), 0);
+
+      const explicitOpening = Number(c.openingBalance) || 0;
+      const recordedTotalBill = Number(c.totalBill) || 0;
+      const openingBalance = explicitOpening > 0
+        ? explicitOpening
+        : Math.max(0, recordedTotalBill - dispatchesBilled);
+
+      const actualTotalBill = openingBalance + dispatchesBilled;
+      const actualRemaining = actualTotalBill - (totalPaidCalc + totalReturnedCalc);
+
+      const dispatchesPieces = custDispatches.reduce((s, d) => s + (!d.isWithoutStock ? (Number(d.quantity) || 0) : 0), 0);
+      const returnedPieces = custReturns.reduce((s, r) => s + (Number(r.quantity) || 0), 0);
+      const actualPieces = (custDispatches.length > 0 || custReturns.length > 0)
+        ? Math.max(0, dispatchesPieces - returnedPieces)
+        : (Number(c.totalPiecesReceived) || 0);
+
+      const storedOpening = Number(c.openingBalance) || 0;
+      const storedTotalBill = Number(c.totalBill) || 0;
+      const storedTotalPaid = Number(c.totalPaid) || 0;
+      const storedRemaining = Number(c.remainingBalance) || 0;
+      const storedPieces = Number(c.totalPiecesReceived) || 0;
+
+      if (
+        Math.abs(storedOpening - openingBalance) > 0.01 ||
+        Math.abs(storedTotalBill - actualTotalBill) > 0.01 ||
+        Math.abs(storedTotalPaid - totalPaidCalc) > 0.01 ||
+        Math.abs(storedRemaining - actualRemaining) > 0.01 ||
+        storedPieces !== actualPieces
+      ) {
+        dbSyncPromises.push(
+          Customer.update({
+            openingBalance,
+            totalBill: actualTotalBill,
+            totalPaid: totalPaidCalc,
+            remainingBalance: actualRemaining,
+            totalPiecesReceived: actualPieces
+          }, { where: { id: c.id } }).catch(() => {})
+        );
+      }
+
+      return {
+        ...c,
+        openingBalance,
+        totalBill: actualTotalBill,
+        totalPaid: totalPaidCalc,
+        totalReturned: totalReturnedCalc,
+        remainingBalance: actualRemaining,
+        totalPiecesReceived: actualPieces,
+        ledgerReconciled: true
+      };
+    });
+
+    if (dbSyncPromises.length > 0) {
+      await Promise.all(dbSyncPromises);
+    }
+
+    return results;
+  }
+
+  /**
+   * Recalculate a single customer's khata totals directly from Outward, CustomerPayment, and CustomerReturn
+   */
+  static async recalculateSingleCustomer(customerId, transaction = null) {
+    if (!customerId) return null;
+    const customer = await Customer.findByPk(customerId, { transaction });
+    if (!customer) return null;
+
+    const [dispatches, payments, returns] = await Promise.all([
+      Outward.findAll({ where: { customerId }, transaction }),
+      CustomerPayment.findAll({ where: { customerId }, transaction }),
+      CustomerReturn.findAll({ where: { customerId }, transaction })
+    ]);
+
+    const dispatchesBilled = dispatches.reduce((s, d) => s + (Number(d.totalSaleAmount) || 0), 0);
+    const totalPaidCalc = payments.reduce((s, p) => s + (Number(p.amount) || 0), 0);
+    const totalReturnedCalc = returns.reduce((s, r) => s + (Number(r.totalAmount) || 0), 0);
+
+    const explicitOpening = Number(customer.openingBalance) || 0;
+    const recordedTotalBill = Number(customer.totalBill) || 0;
+    const openingBalance = explicitOpening > 0
+      ? explicitOpening
+      : Math.max(0, recordedTotalBill - dispatchesBilled);
+
+    const actualTotalBill = openingBalance + dispatchesBilled;
+    const actualRemaining = actualTotalBill - (totalPaidCalc + totalReturnedCalc);
+
+    const dispatchesPieces = dispatches.reduce((s, d) => s + (!d.isWithoutStock ? (Number(d.quantity) || 0) : 0), 0);
+    const returnedPieces = returns.reduce((s, r) => s + (Number(r.quantity) || 0), 0);
+    const actualPieces = (dispatches.length > 0 || returns.length > 0)
+      ? Math.max(0, dispatchesPieces - returnedPieces)
+      : (Number(customer.totalPiecesReceived) || 0);
+
+    await customer.update({
+      openingBalance,
+      totalBill: actualTotalBill,
+      totalPaid: totalPaidCalc,
+      remainingBalance: actualRemaining,
+      totalPiecesReceived: actualPieces
+    }, { transaction });
+
+    return customer;
+  }
+
+  /**
    * List all wholesale customers & shopkeepers
    */
   static async listCustomers({ search, city }) {
@@ -28,7 +224,7 @@ class CustomerService {
       order: [['shopName', 'ASC']]
     });
 
-    return customers.map(c => (c.toJSON ? c.toJSON() : { ...c }));
+    return await CustomerService.reconcileCustomerList(customers);
   }
 
   /**
@@ -47,7 +243,8 @@ class CustomerService {
       throw ApiError.notFound(`Customer with ID "${id}" not found`);
     }
 
-    return customer;
+    const [reconciled] = await CustomerService.reconcileCustomerList([customer]);
+    return reconciled || customer;
   }
 
   /**
@@ -128,21 +325,11 @@ class CustomerService {
     const oldCity = customer.city;
     const oldShopName = customer.shopName;
 
-    // Recalculate opening balance & financial totals if opening balance is updated
+    // Recalculate opening balance & financial totals if opening balance is explicitly updated
     if (data.openingBalance !== undefined && data.openingBalance !== null && data.openingBalance !== '') {
       const newOpening = Math.max(0, Number(data.openingBalance) || 0);
-      const dispatches = await Outward.findAll({ where: { customerId: id } });
-      const payments = await CustomerPayment.findAll({ where: { customerId: id } });
-      const returns = await CustomerReturn.findAll({ where: { customerId: id } });
-
-      const totalBilled = dispatches.reduce((s, d) => s + (Number(d.totalSaleAmount) || 0), 0);
-      const totalPaid = payments.reduce((s, p) => s + (Number(p.amount) || 0), 0);
-      const totalReturned = returns.reduce((s, r) => s + (Number(r.totalAmount) || 0), 0);
-
       data.openingBalance = newOpening;
-      data.totalBill = totalBilled + newOpening;
-      data.totalPaid = totalPaid;
-      data.remainingBalance = data.totalBill - (totalPaid + totalReturned);
+      data.totalBill = newOpening; // Will be reconciled with dispatches immediately below
     }
 
     await customer.update(data);
@@ -177,6 +364,8 @@ class CustomerService {
       await CustomerPayment.update(paymentUpdates, { where: { customerId: id } });
     }
 
+    const [reconciled] = await CustomerService.reconcileCustomerList([customer]);
+
     await AuditService.log({
       action: 'Customer Updated',
       category: 'Wholesale Customers',
@@ -185,7 +374,7 @@ class CustomerService {
       user: currentUser
     });
 
-    return customer;
+    return reconciled || customer;
   }
 
   /**
@@ -309,12 +498,9 @@ class CustomerService {
         recordedBy: currentUser?.name || 'Admin'
       }, { transaction: t });
 
-      // 2. Update Customer Khata
+      // 2. Update Customer Khata directly from true ledger
       const prevBal = Number(customer.remainingBalance);
-      await customer.update({
-        totalPaid: Number(customer.totalPaid || 0) + payAmt,
-        remainingBalance: prevBal - payAmt
-      }, { transaction: t });
+      await CustomerService.recalculateSingleCustomer(customer.id, t);
 
       // 3. Record Audit Log
       await AuditService.log({
@@ -381,14 +567,6 @@ class CustomerService {
       const newAmt = data.amount !== undefined ? Number(data.amount) : oldAmt;
       const diff = newAmt - oldAmt;
 
-      const customer = await Customer.findByPk(payment.customerId, { transaction: t });
-      if (customer && diff !== 0) {
-        await customer.update({
-          totalPaid: Number(customer.totalPaid || 0) + diff,
-          remainingBalance: Number(customer.remainingBalance || 0) - diff
-        }, { transaction: t });
-      }
-
       await payment.update({
         date: data.date || payment.date,
         amount: newAmt,
@@ -396,6 +574,8 @@ class CustomerService {
         refNo: data.refNo || payment.refNo,
         notes: data.notes !== undefined ? data.notes : payment.notes
       }, { transaction: t });
+
+      await CustomerService.recalculateSingleCustomer(payment.customerId, t);
 
       await AuditService.log({
         action: 'Customer Payment Updated',
@@ -426,15 +606,11 @@ class CustomerService {
       }
 
       const payAmt = Number(payment.amount) || 0;
-      const customer = await Customer.findByPk(payment.customerId, { transaction: t });
-      if (customer) {
-        await customer.update({
-          totalPaid: Math.max(0, Number(customer.totalPaid || 0) - payAmt),
-          remainingBalance: Number(customer.remainingBalance || 0) + payAmt
-        }, { transaction: t });
-      }
+      const targetCustomerId = payment.customerId;
 
       await payment.destroy({ transaction: t });
+
+      await CustomerService.recalculateSingleCustomer(targetCustomerId, t);
 
       await AuditService.log({
         action: 'Customer Payment Deleted',

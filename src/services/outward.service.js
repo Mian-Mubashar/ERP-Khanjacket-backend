@@ -157,6 +157,11 @@ class OutwardService {
       }
 
       if (customerRecord) {
+        // Link outward record to matched/new customer
+        if (!newOutward.customerId) {
+          await newOutward.update({ customerId: customerRecord.id }, { transaction: t });
+        }
+
         // If upfront payment was made with this dispatch, record CustomerPayment receipt
         if (paidAmount > 0) {
           const newPayId = `CPAY-${Date.now().toString().slice(-4)}${Math.floor(Math.random() * 90 + 10)}`;
@@ -180,12 +185,8 @@ class OutwardService {
           }, { transaction: t });
         }
 
-        await customerRecord.update({
-          totalPiecesReceived: (customerRecord.totalPiecesReceived || 0) + (isWithoutStock ? 0 : reqQty),
-          totalBill: Number(customerRecord.totalBill || 0) + totalSaleAmount,
-          totalPaid: Number(customerRecord.totalPaid || 0) + paidAmount,
-          remainingBalance: Number(customerRecord.remainingBalance || 0) + netBalanceAddition
-        }, { transaction: t });
+        const CustomerService = require('./customer.service');
+        await CustomerService.recalculateSingleCustomer(customerRecord.id, t);
       }
 
       // 5. Update City Branch Mal counter (only for physical inventory dispatch)
@@ -285,18 +286,6 @@ class OutwardService {
         }
       }
 
-      // 3. Reconcile Customer Khata
-      if (outward.customerId && (qtyDiff !== 0 || billDiff !== 0)) {
-        const customer = await Customer.findByPk(outward.customerId, { transaction: t });
-        if (customer) {
-          await customer.update({
-            totalPiecesReceived: Math.max(0, (customer.totalPiecesReceived || 0) + qtyDiff),
-            totalBill: Math.max(0, Number(customer.totalBill || 0) + billDiff),
-            remainingBalance: Number(customer.remainingBalance || 0) + billDiff
-          }, { transaction: t });
-        }
-      }
-
       const updates = {};
       if (data.date) updates.date = data.date;
       if (data.challanNo) updates.challanNo = data.challanNo;
@@ -308,6 +297,12 @@ class OutwardService {
       if (data.quantity !== undefined || data.unitSalePrice !== undefined) updates.totalSaleAmount = newBill;
 
       await outward.update(updates, { transaction: t });
+
+      // 3. Reconcile Customer Khata directly from ledger
+      if (outward.customerId && (qtyDiff !== 0 || billDiff !== 0)) {
+        const CustomerService = require('./customer.service');
+        await CustomerService.recalculateSingleCustomer(outward.customerId, t);
+      }
 
       await AuditService.log({
         action: 'Outward Dispatch Updated',
@@ -361,20 +356,15 @@ class OutwardService {
         }
       }
 
-      // 3. Revert Customer Khata
-      if (outward.customerId) {
-        const customer = await Customer.findByPk(outward.customerId, { transaction: t });
-        if (customer) {
-          await customer.update({
-            totalPiecesReceived: Math.max(0, (customer.totalPiecesReceived || 0) - qty),
-            totalBill: Math.max(0, Number(customer.totalBill || 0) - billAmt),
-            remainingBalance: Number(customer.remainingBalance || 0) - billAmt
-          }, { transaction: t });
-        }
-      }
+      const targetCustId = outward.customerId;
 
-      // 4. Destroy record
+      // 3. Destroy outward record first, then recalculate Customer Khata from true ledger
       await outward.destroy({ transaction: t });
+
+      if (targetCustId) {
+        const CustomerService = require('./customer.service');
+        await CustomerService.recalculateSingleCustomer(targetCustId, t);
+      }
 
       // 5. Audit Log
       await AuditService.log({

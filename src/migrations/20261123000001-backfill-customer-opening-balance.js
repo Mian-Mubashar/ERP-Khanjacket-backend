@@ -18,10 +18,31 @@ module.exports = {
           AND c.totalBill > COALESCE(o.totalDispatches, 0);
       `);
 
-      // 2. Also ensure remainingBalance in customers table is 100% accurate
+      // 2. Also ensure totalPaid and remainingBalance in customers table are 100% accurate from actual payments & returns
       await queryInterface.sequelize.query(`
-        UPDATE customers
-        SET remainingBalance = totalBill - (COALESCE(totalPaid, 0) + COALESCE(totalReturned, 0));
+        UPDATE customers c
+        LEFT JOIN (
+          SELECT customerId, COALESCE(SUM(totalSaleAmount), 0) AS totalDispatches
+          FROM outward_dispatches
+          WHERE customerId IS NOT NULL
+          GROUP BY customerId
+        ) o ON c.id = o.customerId
+        LEFT JOIN (
+          SELECT customerId, COALESCE(SUM(amount), 0) AS totalPaidAmt
+          FROM customer_payments
+          WHERE customerId IS NOT NULL
+          GROUP BY customerId
+        ) p ON c.id = p.customerId
+        LEFT JOIN (
+          SELECT customerId, COALESCE(SUM(totalAmount), 0) AS totalRetAmt
+          FROM customer_returns
+          WHERE customerId IS NOT NULL
+          GROUP BY customerId
+        ) r ON c.id = r.customerId
+        SET
+          c.totalBill = COALESCE(c.openingBalance, 0) + COALESCE(o.totalDispatches, 0),
+          c.totalPaid = COALESCE(p.totalPaidAmt, 0),
+          c.remainingBalance = (COALESCE(c.openingBalance, 0) + COALESCE(o.totalDispatches, 0)) - (COALESCE(p.totalPaidAmt, 0) + COALESCE(r.totalRetAmt, 0));
       `);
 
       console.log('[Migration] Successfully backfilled openingBalance and verified remainingBalance for customers.');

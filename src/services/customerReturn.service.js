@@ -115,14 +115,9 @@ class CustomerReturnService {
         }, { transaction: t });
       }
 
-      // 3. Cut from Customer's Khata Balance & pieces
-      const prevBal = Number(customer.remainingBalance) || 0;
-      const prevPieces = Number(customer.totalPiecesReceived) || 0;
-
-      await customer.update({
-        totalPiecesReceived: Math.max(0, prevPieces - quantity),
-        remainingBalance: prevBal - totalAmount
-      }, { transaction: t });
+      // 3. Recalculate Customer Khata Balance & pieces from true ledger
+      const CustomerService = require('./customer.service');
+      await CustomerService.recalculateSingleCustomer(customer.id, t);
 
       // 4. Record Audit Log
       await AuditService.log({
@@ -167,16 +162,15 @@ class CustomerReturnService {
         }
       }
 
-      // 2. Revert Customer Khata (restore balance and pieces back)
-      const customer = await Customer.findByPk(returnRecord.customerId, { transaction: t });
-      if (customer) {
-        await customer.update({
-          totalPiecesReceived: (customer.totalPiecesReceived || 0) + returnRecord.quantity,
-          remainingBalance: Number(customer.remainingBalance || 0) + Number(returnRecord.totalAmount || 0)
-        }, { transaction: t });
-      }
+      const targetCustId = returnRecord.customerId;
 
       await returnRecord.destroy({ transaction: t });
+
+      // 2. Recalculate Customer Khata from true ledger
+      if (targetCustId) {
+        const CustomerService = require('./customer.service');
+        await CustomerService.recalculateSingleCustomer(targetCustId, t);
+      }
 
       // 3. Audit Log
       await AuditService.log({
