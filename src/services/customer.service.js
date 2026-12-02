@@ -443,27 +443,19 @@ class CustomerService {
 
       const date = paymentData.date || new Date().toISOString().split('T')[0];
       const method = paymentData.paymentMethod || 'Cash Receipt';
-      const refNo = paymentData.refNo ? String(paymentData.refNo).trim() : `REC-${Date.now().toString().slice(-4)}`;
+      const hasExplicitRef = Boolean(paymentData.refNo && String(paymentData.refNo).trim());
+      const refNo = hasExplicitRef ? String(paymentData.refNo).trim() : `REC-${Date.now().toString().slice(-4)}`;
 
       // Anti-duplicate protection:
-      // If the exact same payment was already recorded within the last 5 seconds (or with the same refNo for this customer),
-      // return the existing payment gracefully to prevent double-deduction.
+      // Match same refNo if explicitly provided, or same amount within 5 seconds if no refNo provided.
       const { Op } = require('sequelize');
-      const duplicateConditions = [
-        {
-          customerId: customer.id,
-          amount: payAmt,
-          createdAt: {
-            [Op.gte]: new Date(Date.now() - 5000)
-          }
-        }
-      ];
-      if (refNo) {
-        duplicateConditions.push({
-          customerId: customer.id,
-          refNo: refNo
-        });
-      }
+      const duplicateConditions = hasExplicitRef
+        ? [{ customerId: customer.id, refNo }]
+        : [{
+            customerId: customer.id,
+            amount: payAmt,
+            createdAt: { [Op.gte]: new Date(Date.now() - 5000) }
+          }];
 
       const existingRecentPayment = await CustomerPayment.findOne({
         where: {
