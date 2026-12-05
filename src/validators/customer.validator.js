@@ -14,6 +14,10 @@ const createCustomerSchema = {
     phone: Joi.string().allow('', null),
     phone2: Joi.string().allow('', null),
     openingBalance: Joi.number().min(0).empty('').default(0),
+    initialBillNo: Joi.string().trim().allow('', null),
+    initialBillAmount: Joi.number().min(0).empty('').default(0),
+    initialBillDate: Joi.string().trim().allow('', null),
+    initialMaalSource: Joi.string().trim().allow('', null),
     notes: Joi.string().allow('', null),
     inUgrahi: Joi.boolean().allow(null).default(false),
     ugrahiRoute: Joi.string().trim().allow('', null)

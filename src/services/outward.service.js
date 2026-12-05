@@ -4,6 +4,82 @@ const AuditService = require('./audit.service');
 
 class OutwardService {
   /**
+   * Canonicalize Maal Source / shop name so bill number uniqueness is scoped per shop
+   */
+  static normalizeSourceLabel(raw) {
+    const val = String(raw || '').trim();
+    if (!val) return '';
+    const lower = val.toLowerCase();
+    if (lower === 'mk collection' || lower === 'mk-collection' || lower === 'mkcollection') {
+      return 'MK Collection';
+    }
+    if (lower === 'khan jacket house' || lower === 'khan jacket' || lower === 'khan jacket shop') {
+      return 'Khan Jacket House';
+    }
+    if (lower === 'warehouse' || lower === 'godam' || lower === 'direct sale (bina stock)') {
+      return 'Warehouse';
+    }
+    return val;
+  }
+
+  /**
+   * Resolve which shop / source issued this outward bill ('MK Collection' | 'Khan Jacket House' | 'Warehouse')
+   */
+  static resolveBillSource({ isWithoutStock, articleNo, articleName, notes } = {}) {
+    const isDirect = Boolean(isWithoutStock) || String(articleNo || '').toUpperCase().trim() === 'DIRECT-SALE';
+    if (!isDirect) {
+      return 'Warehouse';
+    }
+
+    const noteStr = String(notes || '');
+    const noteMatch = noteStr.match(/Maal Source:\s*([^\n|•]+)/i);
+    if (noteMatch && noteMatch[1]) {
+      const fromNotes = OutwardService.normalizeSourceLabel(noteMatch[1]);
+      if (fromNotes) return fromNotes;
+    }
+
+    return OutwardService.normalizeSourceLabel(articleName) || 'Warehouse';
+  }
+
+  /**
+   * Ensure a Bill # (challanNo) is unique within the same Maal Source / shop.
+   * Same Bill # across DIFFERENT shops (e.g. MK Collection #70 and Khan Jacket House #70) is allowed.
+   */
+  static async assertUniqueBillNo(billData, { excludeId = null, transaction = null } = {}) {
+    const rawChallan = String(billData?.challanNo || '').trim();
+    if (!rawChallan) return;
+
+    const normalizedTarget = rawChallan.replace(/^#/, '').trim().toLowerCase();
+    if (!normalizedTarget) return;
+
+    const targetSource = OutwardService.resolveBillSource(billData);
+    const { Op } = require('sequelize');
+
+    const where = {
+      [Op.or]: [
+        sequelize.where(sequelize.fn('LOWER', sequelize.fn('TRIM', sequelize.col('challanNo'))), normalizedTarget),
+        sequelize.where(sequelize.fn('LOWER', sequelize.fn('TRIM', sequelize.col('challanNo'))), `#${normalizedTarget}`)
+      ]
+    };
+    if (excludeId) {
+      where.id = { [Op.ne]: excludeId };
+    }
+
+    const candidates = await Outward.findAll({ where, transaction });
+    const conflict = candidates.find(row => (
+      OutwardService.resolveBillSource(row).toLowerCase() === targetSource.toLowerCase()
+    ));
+
+    if (conflict) {
+      const custInfo = conflict.customerName ? ` (for "${conflict.customerName}")` : '';
+      const displayNo = rawChallan.replace(/^#/, '').trim();
+      throw ApiError.conflict(
+        `Duplicate Bill Number: Bill #${displayNo} already exists in ${targetSource}${custInfo}. Each shop can only use a bill number once.`
+      );
+    }
+  }
+
+  /**
    * List all outward dispatches
    */
   static async listOutward({ search, articleNo, city, customerId }) {
@@ -69,24 +145,21 @@ class OutwardService {
       const date = outwardData.date || new Date().toISOString().split('T')[0];
 
       // Anti-duplicate protection:
-      // If the exact same dispatch was submitted within the last 5 seconds (or with the same challanNo),
-      // return the existing record gracefully to avoid duplicate deductions.
+      // Block ONLY if an identical dispatch (same challanNo, article, maal source, qty, price, customer & destination)
+      // was submitted within the last 5 seconds (double-click protection), while allowing the same Bill # across
+      // different Maal Sources (MK Collection, Khan Jacket House, Warehouse), customers, or dates.
       const { Op } = require('sequelize');
-      const duplicateConditions = [];
-      if (outwardData.challanNo) {
-        duplicateConditions.push({ challanNo: challanNo });
-      }
-      duplicateConditions.push({
-        articleNo: article.articleNo,
-        quantity: reqQty,
-        unitSalePrice,
-        customerName: (outwardData.customerName || '').trim(),
-        destination: (outwardData.destination || '').trim(),
-        createdAt: { [Op.gte]: new Date(Date.now() - 5000) }
-      });
-
       const existingRecentOutward = await Outward.findOne({
-        where: { [Op.or]: duplicateConditions },
+        where: {
+          challanNo,
+          articleNo: article.articleNo,
+          articleName: outwardData.articleName || article.name,
+          quantity: reqQty,
+          unitSalePrice,
+          customerName: (outwardData.customerName || '').trim(),
+          destination: (outwardData.destination || '').trim(),
+          createdAt: { [Op.gte]: new Date(Date.now() - 5000) }
+        },
         transaction: t
       });
 
@@ -94,6 +167,15 @@ class OutwardService {
         await t.rollback();
         return existingRecentOutward;
       }
+
+      // Enforce per-shop Bill # uniqueness (same Bill # allowed across different Maal Sources, blocked within same source)
+      await OutwardService.assertUniqueBillNo({
+        challanNo,
+        isWithoutStock,
+        articleNo: article.articleNo,
+        articleName: outwardData.articleName || article.name,
+        notes: outwardData.notes || ''
+      }, { transaction: t });
 
       // 2. Create Outward Record
       const newOutward = await Outward.create({
@@ -288,7 +370,17 @@ class OutwardService {
 
       const updates = {};
       if (data.date) updates.date = data.date;
-      if (data.challanNo) updates.challanNo = data.challanNo;
+      if (data.challanNo !== undefined && String(data.challanNo).trim()) {
+        const cleanChallan = String(data.challanNo).trim();
+        await OutwardService.assertUniqueBillNo({
+          challanNo: cleanChallan,
+          isWithoutStock: outward.isWithoutStock,
+          articleNo: outward.articleNo,
+          articleName: outward.articleName,
+          notes: data.notes !== undefined ? data.notes : outward.notes
+        }, { excludeId: outward.id, transaction: t });
+        updates.challanNo = cleanChallan;
+      }
       if (data.gatePassNo !== undefined) updates.gatePassNo = data.gatePassNo;
       if (data.destination !== undefined) updates.destination = data.destination;
       if (data.notes !== undefined) updates.notes = data.notes;

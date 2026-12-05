@@ -1,4 +1,4 @@
-const { sequelize, Customer, CustomerPayment, Outward, City, CustomerReturn } = require('../models');
+const { sequelize, Customer, CustomerPayment, Outward, City, CustomerReturn, Article } = require('../models');
 const ApiError = require('../utils/apiError');
 const AuditService = require('./audit.service');
 
@@ -268,6 +268,10 @@ class CustomerService {
     }
 
     const opening = Number(custData.openingBalance) || 0;
+    const initialBillAmt = Number(custData.initialBillAmount) || 0;
+    const initialMaalSource = (custData.initialMaalSource || '').trim() || 'Warehouse';
+    const initialBillDate = (custData.initialBillDate || '').trim() || new Date().toISOString().split('T')[0];
+    const initialBillNo = (custData.initialBillNo || '').trim() || `CH-${Date.now().toString().slice(-4)}`;
 
     const t = await sequelize.transaction();
     try {
@@ -290,23 +294,103 @@ class CustomerService {
         ugrahiRoute: custData.inUgrahi ? (custData.ugrahiRoute?.trim() || 'Lahore') : null
       }, { transaction: t });
 
+      let createdOutward = null;
+      if (initialBillAmt > 0) {
+        const OutwardService = require('./outward.service');
+        await OutwardService.assertUniqueBillNo({
+          challanNo: initialBillNo,
+          isWithoutStock: true,
+          articleNo: 'DIRECT-SALE',
+          articleName: initialMaalSource,
+          notes: `Maal Source: ${initialMaalSource}`
+        }, { transaction: t });
+
+        let directArticle = await Article.findByPk('DIRECT-SALE', { transaction: t });
+        if (!directArticle) {
+          directArticle = await Article.create({
+            articleNo: 'DIRECT-SALE',
+            name: 'Direct Sale (Bina Stock)',
+            category: 'General',
+            stuff: 'Standard',
+            unitCost: initialBillAmt,
+            unitSalePrice: initialBillAmt,
+            currentStock: 0,
+            totalPurchased: 0,
+            totalOut: 0,
+            status: 'Active'
+          }, { transaction: t });
+        }
+
+        const outwardId = `OUT-${Date.now().toString().slice(-4)}${Math.floor(Math.random() * 90 + 10)}`;
+        createdOutward = await Outward.create({
+          id: outwardId,
+          challanNo: initialBillNo,
+          date: initialBillDate,
+          articleNo: 'DIRECT-SALE',
+          articleName: initialMaalSource,
+          category: 'General',
+          quantity: 1,
+          city: newCustomer.city,
+          customerId: newCustomer.id,
+          destination: newCustomer.marketAddress || newCustomer.city,
+          customerName: newCustomer.shopName,
+          customerPhone: newCustomer.phone || '',
+          unitSalePrice: initialBillAmt,
+          totalSaleAmount: initialBillAmt,
+          gatePassNo: 'DIRECT',
+          isWithoutStock: true,
+          recordedBy: currentUser?.name || 'Admin',
+          notes: `Maal Source: ${initialMaalSource}`
+        }, { transaction: t });
+
+        await CustomerService.recalculateSingleCustomer(newCustomer.id, t);
+      }
+
       // Increment City shops counter
       const cityRecord = await City.findOne({ where: { name: newCustomer.city }, transaction: t });
       if (cityRecord) {
         await cityRecord.update({ totalShops: (cityRecord.totalShops || 0) + 1 }, { transaction: t });
       }
 
+      const totalInitialKhata = opening + initialBillAmt;
       await AuditService.log({
         action: 'Shopkeeper Registered',
         category: 'Wholesale Customers',
-        details: `Added shop ${newCustomer.shopName}${newCustomer.shopkeeperName ? ` (${newCustomer.shopkeeperName})` : ''} in ${newCustomer.city}`,
-        impact: `Opening Khata Balance: Rs. ${opening.toLocaleString()}`,
+        details: `Added shop ${newCustomer.shopName}${newCustomer.shopkeeperName ? ` (${newCustomer.shopkeeperName})` : ''} in ${newCustomer.city}${createdOutward ? ` with Initial Bill #${initialBillNo} (${initialMaalSource})` : ''}`,
+        impact: `Initial Khata: Rs. ${totalInitialKhata.toLocaleString()}${createdOutward ? ` (Opening: Rs. ${opening.toLocaleString()} + Bill: Rs. ${initialBillAmt.toLocaleString()})` : ''}`,
         user: currentUser,
         transaction: t
       });
 
       await t.commit();
-      return newCustomer;
+
+      if (createdOutward) {
+        try {
+          const NotificationService = require('./notification.service');
+          NotificationService.createNotification({
+            type: 'BILL',
+            title: `Bill #${initialBillNo}: Rs. ${initialBillAmt.toLocaleString()}`,
+            message: `${newCustomer.shopName} ke naam pehla bill #${initialBillNo} (${initialMaalSource}) add ho gaya`,
+            category: 'Dispatches',
+            referenceId: initialBillNo,
+            city: newCustomer.city || '',
+            customerName: newCustomer.shopName || '',
+            amount: initialBillAmt,
+            urgency: 'info'
+          }).catch(() => {});
+        } catch (notifErr) {
+          // Safe ignore
+        }
+      }
+
+      const freshCustomer = await Customer.findByPk(newCustomer.id);
+      const resultJson = freshCustomer ? freshCustomer.toJSON() : newCustomer.toJSON();
+      return {
+        ...resultJson,
+        totalReturned: 0,
+        ledgerReconciled: true,
+        initialOutward: createdOutward ? createdOutward.toJSON() : null
+      };
     } catch (error) {
       await t.rollback();
       throw error;
