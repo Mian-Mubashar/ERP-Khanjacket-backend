@@ -6,6 +6,13 @@ const router = express.Router();
 
 router.use(authenticate);
 
+// Clearing Agent Khata routes (must stay above /:id routes)
+router.get('/agents', ClearanceController.listAgents);
+router.post('/agents', ClearanceController.createAgent);
+router.put('/agents/:id', ClearanceController.updateAgent);
+router.delete('/agents/:id', ClearanceController.deleteAgent);
+router.post('/agents/:id/payments', ClearanceController.recordAgentPayment);
+
 router.post('/', ClearanceController.create);
 router.get('/', ClearanceController.list);
 router.get('/:id', ClearanceController.getOne);

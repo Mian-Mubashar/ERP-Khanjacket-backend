@@ -9,11 +9,11 @@ const ClearancePayment = sequelize.define('ClearancePayment', {
   },
   clearanceId: {
     type: DataTypes.STRING(50),
-    allowNull: false,
-    references: {
-      model: 'container_clearances',
-      key: 'id'
-    }
+    allowNull: true
+  },
+  agentId: {
+    type: DataTypes.STRING(50),
+    allowNull: true
   },
   clearingAgent: {
     type: DataTypes.STRING(150),

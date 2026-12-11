@@ -1,10 +1,405 @@
-const { ContainerClearance, Purchase, ClearancePayment } = require('../models');
+const { sequelize, ContainerClearance, Purchase, ClearancePayment, ClearingAgent } = require('../models');
 const AuditService = require('./audit.service');
 const NotificationService = require('./notification.service');
 const ApiError = require('../utils/apiError');
 const { Op } = require('sequelize');
 
 class ClearanceService {
+  /**
+   * Find an existing ClearingAgent by id or case-insensitive name, or auto-create one
+   */
+  static async findOrCreateAgent({ agentId, clearingAgent, party, consignee, agency, port, contactPhone }, transaction = null) {
+    if (agentId) {
+      const byId = await ClearingAgent.findByPk(agentId, { transaction });
+      if (byId) return byId;
+    }
+
+    const cleanName = String(clearingAgent || 'BARCA TRADERS').trim();
+    const existing = await ClearingAgent.findOne({
+      where: sequelize.where(sequelize.fn('LOWER', sequelize.fn('TRIM', sequelize.col('name'))), cleanName.toLowerCase()),
+      transaction
+    });
+    if (existing) return existing;
+
+    const allAgents = await ClearingAgent.findAll({ attributes: ['id'], raw: true, transaction });
+    let maxNum = 0;
+    allAgents.forEach(a => {
+      const m = String(a.id || '').match(/CAG-(\d+)/i);
+      if (m) {
+        const n = parseInt(m[1], 10);
+        if (!isNaN(n) && n > maxNum) maxNum = n;
+      }
+    });
+    const newId = `CAG-${maxNum + 1}`;
+    return await ClearingAgent.create({
+      id: newId,
+      name: cleanName,
+      party: party ? String(party).trim() : null,
+      consignee: consignee ? String(consignee).trim() : null,
+      agency: agency ? String(agency).trim() : null,
+      port: port ? String(port).trim() : 'AKDP',
+      phone: contactPhone ? String(contactPhone).trim() : null,
+      openingBalance: 0
+    }, { transaction });
+  }
+
+  /**
+   * List all Clearing Agents with reconciled Khata totals (Opening Balance + Bills - All Payments)
+   */
+  static async listAgents({ search } = {}) {
+    const [agents, allClearances, allPayments] = await Promise.all([
+      ClearingAgent.findAll({ order: [['name', 'ASC']] }),
+      ContainerClearance.findAll({
+        include: [{ model: ClearancePayment, as: 'payments' }],
+        order: [['billDate', 'DESC'], ['createdAt', 'DESC']]
+      }),
+      ClearancePayment.findAll({
+        order: [['date', 'DESC'], ['createdAt', 'DESC']]
+      })
+    ]);
+
+    const enriched = agents.map(a => {
+      const ag = a.toJSON();
+      const nameLower = String(ag.name || '').trim().toLowerCase();
+
+      const bills = allClearances
+        .filter(c => c.agentId === ag.id || (!c.agentId && String(c.clearingAgent || '').trim().toLowerCase() === nameLower))
+        .map(c => c.toJSON());
+      const billIdSet = new Set(bills.map(b => b.id));
+
+      const paymentMap = new Map();
+      allPayments.forEach(p => {
+        const pj = p.toJSON();
+        const matchesAgent = pj.agentId === ag.id || (pj.clearanceId && billIdSet.has(pj.clearanceId)) || (!pj.agentId && !pj.clearanceId && String(pj.clearingAgent || '').trim().toLowerCase() === nameLower);
+        if (matchesAgent && !paymentMap.has(pj.id)) {
+          const linkedBill = bills.find(b => b.id === pj.clearanceId);
+          paymentMap.set(pj.id, {
+            ...pj,
+            billInvoiceNo: linkedBill?.invoiceNo || null,
+            containerNumber: linkedBill?.containerNumber || null
+          });
+        }
+      });
+
+      const agentPayments = Array.from(paymentMap.values());
+      const openingBalance = Number(ag.openingBalance) || 0;
+      const billsTotal = bills.reduce((s, b) => s + (Number(b.grandTotal) || 0), 0);
+      const totalGrand = openingBalance + billsTotal;
+      const totalPaid = agentPayments.reduce((s, p) => s + (Number(p.amount) || 0), 0);
+      const totalRemaining = totalGrand - totalPaid;
+
+      let status = 'UNPAID';
+      if (totalRemaining <= 0 && totalGrand > 0) status = 'CLEARED';
+      else if (totalPaid > 0) status = 'PARTIAL';
+
+      return {
+        ...ag,
+        isAgentKhata: true,
+        agentName: ag.name,
+        openingBalance,
+        billsTotal,
+        totalGrand,
+        totalPaid,
+        totalRemaining,
+        bills,
+        allPayments: agentPayments,
+        status
+      };
+    });
+
+    if (search && search.trim()) {
+      const q = search.trim().toLowerCase();
+      return enriched.filter(ag =>
+        (ag.name || '').toLowerCase().includes(q) ||
+        (ag.party || '').toLowerCase().includes(q) ||
+        (ag.consignee || '').toLowerCase().includes(q) ||
+        (ag.agency || '').toLowerCase().includes(q) ||
+        (ag.port || '').toLowerCase().includes(q) ||
+        (ag.phone || '').toLowerCase().includes(q)
+      );
+    }
+
+    return enriched;
+  }
+
+  /**
+   * Create a new Clearing Agent Khata (with optional Opening Balance & optional Initial Bill)
+   */
+  static async createAgent(data, currentUser) {
+    const cleanName = String(data.name || '').trim();
+    if (!cleanName) {
+      throw ApiError.badRequest('Clearing Agent / Company name is required.');
+    }
+
+    const existing = await ClearingAgent.findOne({
+      where: sequelize.where(sequelize.fn('LOWER', sequelize.fn('TRIM', sequelize.col('name'))), cleanName.toLowerCase())
+    });
+    if (existing) {
+      throw ApiError.conflict(`Clearing agent "${cleanName}" already exists.`);
+    }
+
+    const openingBalance = Math.max(0, Number(data.openingBalance) || 0);
+    const initialBillAmount = Math.max(0, Number(data.initialBillAmount) || 0);
+    const initialBillNo = String(data.initialBillNo || '').trim() || `CLR-${Date.now().toString().slice(-4)}`;
+    const initialBillDate = String(data.initialBillDate || '').trim() || new Date().toISOString().split('T')[0];
+    const initialContainerNo = String(data.initialContainerNo || '').trim() || 'N/A';
+    const totalInitial = openingBalance + initialBillAmount;
+
+    const t = await sequelize.transaction();
+    let agent;
+    try {
+      const allAgents = await ClearingAgent.findAll({ attributes: ['id'], raw: true, transaction: t });
+      let maxNum = 0;
+      allAgents.forEach(a => {
+        const m = String(a.id || '').match(/CAG-(\d+)/i);
+        if (m) {
+          const n = parseInt(m[1], 10);
+          if (!isNaN(n) && n > maxNum) maxNum = n;
+        }
+      });
+      const agentId = `CAG-${maxNum + 1}`;
+
+      agent = await ClearingAgent.create({
+        id: agentId,
+        name: cleanName,
+        party: data.party ? String(data.party).trim() : null,
+        consignee: data.consignee ? String(data.consignee).trim() : null,
+        agency: data.agency ? String(data.agency).trim() : null,
+        port: data.port ? String(data.port).trim() : 'AKDP',
+        phone: data.phone ? String(data.phone).trim() : null,
+        openingBalance,
+        notes: data.notes ? String(data.notes).trim() : null
+      }, { transaction: t });
+
+      let initialClearance = null;
+      if (initialBillAmount > 0) {
+        const clrId = `CLR-${Date.now().toString().slice(-4)}${Math.floor(Math.random() * 90 + 10)}`;
+        initialClearance = await ContainerClearance.create({
+          id: clrId,
+          invoiceNo: initialBillNo,
+          clearingAgent: cleanName,
+          agentId: agent.id,
+          consignee: agent.consignee || 'GUL TRADER',
+          party: agent.party || 'TOOR HAJI',
+          agency: agent.agency || 'ABASEEN',
+          port: agent.port || 'AKDP',
+          weight: '—',
+          containerSize: '40 FT',
+          gdNo: '',
+          blNumber: '',
+          containerNumber: initialContainerNo,
+          billDate: initialBillDate,
+          purchaseId: null,
+          customDuty: 0,
+          shippingLineCharges: 0,
+          portPayment: 0,
+          clearanceCharges: 0,
+          consigneeCharges: 0,
+          dryPortExpenses: 0,
+          serviceCharges: 0,
+          agencyFee: 0,
+          insCharges: 0,
+          roadTransport: 0,
+          driver: 0,
+          craneLabour: 0,
+          railway: 0,
+          otherExpenses: initialBillAmount,
+          totalDutyAmount: 0,
+          totalExpenses: initialBillAmount,
+          grandTotal: initialBillAmount,
+          paidAmount: 0,
+          remainingAmount: initialBillAmount,
+          paymentStatus: 'Unpaid',
+          contactPhone: agent.phone || '',
+          notes: data.notes ? String(data.notes).trim() : 'Initial Clearance Bill'
+        }, { transaction: t });
+      }
+
+      await AuditService.log({
+        action: 'Clearing Agent Khata Created',
+        category: 'Import Clearing Khata',
+        details: `Added clearing agent ${cleanName}${initialClearance ? ` with Initial Bill #${initialBillNo} (Rs. ${initialBillAmount.toLocaleString()})` : ''}`,
+        impact: `Initial Khata: Rs. ${totalInitial.toLocaleString()} (Opening: Rs. ${openingBalance.toLocaleString()})`,
+        user: currentUser,
+        transaction: t
+      });
+
+      await t.commit();
+    } catch (err) {
+      if (!t.finished) await t.rollback();
+      throw err;
+    }
+
+    if (totalInitial > 0) {
+      NotificationService.createNotification({
+        type: 'BILL',
+        title: `Clearance Khata: ${cleanName}`,
+        message: `${cleanName} ka clearance khata open hua (Initial Baqaya: Rs. ${totalInitial.toLocaleString()})`,
+        category: 'Import Clearing',
+        referenceId: agent.id,
+        city: agent.port || 'AKDP',
+        amount: totalInitial,
+        urgency: 'info'
+      }).catch(() => {});
+    }
+
+    const agentsList = await this.listAgents();
+    return agentsList.find(a => a.id === agent.id) || agent;
+  }
+
+  /**
+   * Update a Clearing Agent Khata profile & opening balance
+   */
+  static async updateAgent(id, data, currentUser) {
+    const agent = await ClearingAgent.findByPk(id);
+    if (!agent) throw ApiError.notFound(`Clearing agent "${id}" not found`);
+
+    const nextName = data.name !== undefined ? String(data.name).trim() : agent.name;
+    if (!nextName) throw ApiError.badRequest('Clearing Agent name is required.');
+
+    if (nextName.toLowerCase() !== agent.name.toLowerCase()) {
+      const dup = await ClearingAgent.findOne({
+        where: {
+          id: { [Op.ne]: id },
+          [Op.and]: sequelize.where(sequelize.fn('LOWER', sequelize.fn('TRIM', sequelize.col('name'))), nextName.toLowerCase())
+        }
+      });
+      if (dup) throw ApiError.conflict(`Clearing agent "${nextName}" already exists.`);
+    }
+
+    const oldName = agent.name;
+    const t = await sequelize.transaction();
+    try {
+      await agent.update({
+        name: nextName,
+        party: data.party !== undefined ? (data.party ? String(data.party).trim() : null) : agent.party,
+        consignee: data.consignee !== undefined ? (data.consignee ? String(data.consignee).trim() : null) : agent.consignee,
+        agency: data.agency !== undefined ? (data.agency ? String(data.agency).trim() : null) : agent.agency,
+        port: data.port !== undefined ? (data.port ? String(data.port).trim() : null) : agent.port,
+        phone: data.phone !== undefined ? (data.phone ? String(data.phone).trim() : null) : agent.phone,
+        openingBalance: data.openingBalance !== undefined ? Math.max(0, Number(data.openingBalance) || 0) : agent.openingBalance,
+        notes: data.notes !== undefined ? (data.notes ? String(data.notes).trim() : null) : agent.notes
+      }, { transaction: t });
+
+      if (nextName !== oldName) {
+        await ContainerClearance.update(
+          { clearingAgent: nextName },
+          { where: { agentId: id }, transaction: t }
+        );
+        await ClearancePayment.update(
+          { clearingAgent: nextName },
+          { where: { agentId: id }, transaction: t }
+        );
+      }
+
+      await AuditService.log({
+        action: 'Clearing Agent Updated',
+        category: 'Import Clearing Khata',
+        details: `Updated clearing agent ${nextName}`,
+        user: currentUser,
+        transaction: t
+      });
+
+      await t.commit();
+    } catch (err) {
+      if (!t.finished) await t.rollback();
+      throw err;
+    }
+
+    const agentsList = await this.listAgents();
+    return agentsList.find(a => a.id === id) || agent;
+  }
+
+  /**
+   * Delete a Clearing Agent Khata along with linked bills and payments
+   */
+  static async deleteAgent(id, currentUser) {
+    const agent = await ClearingAgent.findByPk(id);
+    if (!agent) throw ApiError.notFound(`Clearing agent "${id}" not found`);
+
+    const t = await sequelize.transaction();
+    try {
+      const bills = await ContainerClearance.findAll({ where: { agentId: id }, attributes: ['id'], transaction: t });
+      const billIds = bills.map(b => b.id);
+
+      await ClearancePayment.destroy({
+        where: {
+          [Op.or]: [
+            { agentId: id },
+            ...(billIds.length > 0 ? [{ clearanceId: { [Op.in]: billIds } }] : [])
+          ]
+        },
+        transaction: t
+      });
+      await ContainerClearance.destroy({ where: { agentId: id }, transaction: t });
+      await agent.destroy({ transaction: t });
+
+      await AuditService.log({
+        action: 'Clearing Agent Deleted',
+        category: 'Import Clearing Khata',
+        details: `Deleted clearing agent ${agent.name} (${agent.id})`,
+        user: currentUser,
+        transaction: t
+      });
+
+      await t.commit();
+      return { success: true, message: `Clearing agent "${agent.name}" deleted successfully` };
+    } catch (err) {
+      if (!t.finished) await t.rollback();
+      throw err;
+    }
+  }
+
+  /**
+   * Record a payment against a Clearing Agent Khata (either linked to a bill or direct Khata / Opening Balance payment)
+   */
+  static async recordAgentPayment(agentId, data, currentUser) {
+    if (data.clearanceId) {
+      return await this.recordPayment(data.clearanceId, data, currentUser);
+    }
+
+    const agent = await ClearingAgent.findByPk(agentId);
+    if (!agent) throw ApiError.notFound(`Clearing agent "${agentId}" not found`);
+
+    const amount = Number(data.amount);
+    if (isNaN(amount) || amount <= 0) {
+      throw ApiError.badRequest('Payment amount must be greater than 0');
+    }
+
+    const paymentId = `CPAY-${Date.now().toString().slice(-4)}${Math.floor(Math.random() * 90 + 10)}`;
+    const payment = await ClearancePayment.create({
+      id: paymentId,
+      clearanceId: null,
+      agentId: agent.id,
+      clearingAgent: agent.name,
+      date: data.date || new Date().toISOString().split('T')[0],
+      amount,
+      paymentMethod: data.paymentMethod || 'Bank Transfer / Wire',
+      refNo: data.refNo ? String(data.refNo).trim() : null,
+      notes: data.notes ? String(data.notes).trim() : 'Direct Khata Adaigi',
+      recordedBy: currentUser?.name || 'Admin Khan'
+    });
+
+    AuditService.log({
+      action: 'Clearance Agent Payment Recorded',
+      category: 'Import Clearing Khata',
+      details: `Paid Rs. ${amount.toLocaleString()} directly to ${agent.name} Khata`,
+      user: currentUser
+    }).catch(() => {});
+
+    NotificationService.createNotification({
+      type: 'PAYMENT',
+      category: 'WASOOLI',
+      title: 'Clearance Payment Paid',
+      message: `Paid Rs. ${amount.toLocaleString()} to ${agent.name} (Khata Adaigi)`,
+      referenceId: agent.id,
+      amount
+    }).catch(() => {});
+
+    const agentsList = await this.listAgents();
+    return { payment, agent: agentsList.find(a => a.id === agent.id) || null };
+  }
+
   /**
    * Calculate totals helper
    */
@@ -83,10 +478,21 @@ class ClearanceService {
     const computed = this.computeTotals(data);
     const id = `CLR-${Date.now().toString().slice(-4)}${Math.floor(Math.random() * 90 + 10)}`;
 
+    const linkedAgent = await this.findOrCreateAgent({
+      agentId: data.agentId,
+      clearingAgent: data.clearingAgent,
+      party: data.party,
+      consignee: data.consignee,
+      agency: data.agency,
+      port: data.port,
+      contactPhone: data.contactPhone
+    });
+
     const clearance = await ContainerClearance.create({
       id,
       invoiceNo: (data.invoiceNo || '1110').trim(),
-      clearingAgent: (data.clearingAgent || 'BARCA TRADERS').trim(),
+      clearingAgent: linkedAgent.name,
+      agentId: linkedAgent.id,
       consignee: (data.consignee || 'GUL TRADER').trim(),
       party: (data.party || 'TOOR HAJI').trim(),
       agency: (data.agency || 'ABASEEN').trim(),
@@ -111,6 +517,7 @@ class ClearanceService {
         await ClearancePayment.create({
           id: `CPAY-${Date.now().toString().slice(-4)}${Math.floor(Math.random() * 90 + 10)}`,
           clearanceId: id,
+          agentId: clearance.agentId,
           clearingAgent: clearance.clearingAgent,
           date: clearance.billDate,
           amount: computed.paidAmount,
@@ -216,6 +623,7 @@ class ClearanceService {
     const payment = await ClearancePayment.create({
       id: paymentId,
       clearanceId,
+      agentId: clearance.agentId || null,
       clearingAgent: clearance.clearingAgent,
       date: data.date || new Date().toISOString().split('T')[0],
       amount,
@@ -281,13 +689,13 @@ class ClearanceService {
     if (!payment) throw ApiError.notFound(`Payment "${paymentId}" not found`);
 
     const clearanceId = payment.clearanceId;
-    const clearance = await ContainerClearance.findByPk(clearanceId);
+    const clearance = clearanceId ? await ContainerClearance.findByPk(clearanceId) : null;
     const deletedAmount = Number(payment.amount) || 0;
 
     await payment.destroy();
 
     // Recalculate totals
-    if (clearance) {
+    if (clearance && clearanceId) {
       const allPayments = await ClearancePayment.findAll({ where: { clearanceId } });
       const totalPaid = allPayments.reduce((s, p) => s + (Number(p.amount) || 0), 0);
       const grandTotal = Number(clearance.grandTotal) || 0;
@@ -320,7 +728,7 @@ class ClearanceService {
     if (!payment) throw ApiError.notFound(`Payment "${paymentId}" not found`);
 
     const clearanceId = payment.clearanceId;
-    const clearance = await ContainerClearance.findByPk(clearanceId);
+    const clearance = clearanceId ? await ContainerClearance.findByPk(clearanceId) : null;
     const oldAmount = Number(payment.amount) || 0;
     const newAmount = data.amount !== undefined ? Math.max(0, Number(data.amount) || 0) : oldAmount;
 
@@ -333,7 +741,7 @@ class ClearanceService {
     });
 
     // Recalculate totals
-    if (clearance) {
+    if (clearance && clearanceId) {
       const allPayments = await ClearancePayment.findAll({ where: { clearanceId } });
       const totalPaid = allPayments.reduce((s, p) => s + (Number(p.amount) || 0), 0);
       const grandTotal = Number(clearance.grandTotal) || 0;
@@ -379,6 +787,16 @@ class ClearanceService {
 
     const currentAgent = data.clearingAgent ? String(data.clearingAgent).trim() : clearance.clearingAgent;
     const billDate = data.billDate || clearance.billDate;
+    const linkedAgent = await this.findOrCreateAgent({
+      agentId: data.agentId || (currentAgent === clearance.clearingAgent ? clearance.agentId : null),
+      clearingAgent: currentAgent,
+      party: data.party !== undefined ? data.party : clearance.party,
+      consignee: data.consignee !== undefined ? data.consignee : clearance.consignee,
+      agency: data.agency !== undefined ? data.agency : clearance.agency,
+      port: data.port !== undefined ? data.port : clearance.port,
+      contactPhone: data.contactPhone !== undefined ? data.contactPhone : clearance.contactPhone
+    });
+    const nextAgentId = linkedAgent?.id || clearance.agentId || null;
 
     // Handle ClearancePayment ledger synchronization
     const existingPayments = await ClearancePayment.findAll({ where: { clearanceId: id } });
@@ -388,6 +806,7 @@ class ClearanceService {
         await ClearancePayment.create({
           id: `CPAY-${Date.now().toString().slice(-4)}${Math.floor(Math.random() * 90 + 10)}`,
           clearanceId: id,
+          agentId: nextAgentId,
           clearingAgent: currentAgent,
           date: billDate,
           amount: targetPaidAmount,
@@ -413,9 +832,9 @@ class ClearanceService {
       const delta = targetPaidAmount - ledgerPaid;
 
       // Keep clearingAgent in sync across all payments
-      if (currentAgent !== clearance.clearingAgent) {
+      if (currentAgent !== clearance.clearingAgent || nextAgentId !== clearance.agentId) {
         await ClearancePayment.update(
-          { clearingAgent: currentAgent },
+          { clearingAgent: currentAgent, agentId: nextAgentId },
           { where: { clearanceId: id } }
         );
       }
@@ -453,6 +872,7 @@ class ClearanceService {
     await clearance.update({
       invoiceNo: data.invoiceNo ? String(data.invoiceNo).trim() : clearance.invoiceNo,
       clearingAgent: currentAgent,
+      agentId: nextAgentId,
       consignee: data.consignee !== undefined ? String(data.consignee).trim() : clearance.consignee,
       party: data.party !== undefined ? String(data.party).trim() : clearance.party,
       agency: data.agency !== undefined ? String(data.agency).trim() : clearance.agency,

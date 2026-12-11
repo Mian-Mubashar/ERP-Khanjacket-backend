@@ -17,6 +17,10 @@ const ContainerClearance = sequelize.define('ContainerClearance', {
     allowNull: false,
     defaultValue: 'BARCA TRADERS'
   },
+  agentId: {
+    type: DataTypes.STRING(50),
+    allowNull: true
+  },
   consignee: {
     type: DataTypes.STRING(150),
     allowNull: true,

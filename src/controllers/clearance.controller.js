@@ -2,6 +2,52 @@ const ClearanceService = require('../services/clearance.service');
 const ApiResponse = require('../utils/apiResponse');
 
 class ClearanceController {
+  // Clearing Agent Khata Endpoints
+  static async listAgents(req, res, next) {
+    try {
+      const agents = await ClearanceService.listAgents(req.query);
+      return ApiResponse.success(res, agents, 'Clearing agents retrieved successfully');
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async createAgent(req, res, next) {
+    try {
+      const agent = await ClearanceService.createAgent(req.body, req.user);
+      return ApiResponse.created(res, agent, 'Clearing agent Khata created successfully');
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async updateAgent(req, res, next) {
+    try {
+      const agent = await ClearanceService.updateAgent(req.params.id, req.body, req.user);
+      return ApiResponse.success(res, agent, 'Clearing agent Khata updated successfully');
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async deleteAgent(req, res, next) {
+    try {
+      const result = await ClearanceService.deleteAgent(req.params.id, req.user);
+      return ApiResponse.success(res, result, 'Clearing agent Khata deleted successfully');
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async recordAgentPayment(req, res, next) {
+    try {
+      const result = await ClearanceService.recordAgentPayment(req.params.id, req.body, req.user);
+      return ApiResponse.created(res, result, 'Clearance agent payment recorded successfully');
+    } catch (error) {
+      next(error);
+    }
+  }
+
   static async create(req, res, next) {
     try {
       const clearance = await ClearanceService.createClearance(req.body, req.user);

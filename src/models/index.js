@@ -23,6 +23,7 @@ const ContainerClearance = require('./ContainerClearance');
 const ClearancePayment = require('./ClearancePayment');
 const CustomerReturn = require('./CustomerReturn');
 const DevicePushToken = require('./DevicePushToken');
+const ClearingAgent = require('./ClearingAgent');
 
 // Define Relationships
 
@@ -92,6 +93,13 @@ ClearancePayment.belongsTo(ContainerClearance, { foreignKey: 'clearanceId', as: 
 Customer.hasMany(CustomerReturn, { foreignKey: 'customerId', as: 'returns', onDelete: 'CASCADE' });
 CustomerReturn.belongsTo(Customer, { foreignKey: 'customerId', as: 'customer' });
 
+// ClearingAgent <-> ContainerClearance & ClearancePayment (1:N)
+ClearingAgent.hasMany(ContainerClearance, { foreignKey: 'agentId', as: 'clearances', onDelete: 'SET NULL' });
+ContainerClearance.belongsTo(ClearingAgent, { foreignKey: 'agentId', as: 'agent' });
+
+ClearingAgent.hasMany(ClearancePayment, { foreignKey: 'agentId', as: 'payments', onDelete: 'SET NULL' });
+ClearancePayment.belongsTo(ClearingAgent, { foreignKey: 'agentId', as: 'agent' });
+
 // Article <-> CustomerReturn (1:N)
 Article.hasMany(CustomerReturn, { foreignKey: 'articleNo', as: 'returns', onDelete: 'RESTRICT' });
 CustomerReturn.belongsTo(Article, { foreignKey: 'articleNo', as: 'article' });
@@ -120,6 +128,7 @@ module.exports = {
   Notification,
   ContainerClearance,
   ClearancePayment,
+  ClearingAgent,
   CustomerReturn,
   DevicePushToken
 };
