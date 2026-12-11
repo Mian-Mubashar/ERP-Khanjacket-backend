@@ -37,6 +37,11 @@ const ClearingAgent = sequelize.define('ClearingAgent', {
     allowNull: false,
     defaultValue: 0
   },
+  openingType: {
+    type: DataTypes.STRING(20),
+    allowNull: false,
+    defaultValue: 'PAYABLE' // 'PAYABLE' (Dena Hai) | 'RECEIVABLE' (Lena Hai)
+  },
   notes: {
     type: DataTypes.TEXT,
     allowNull: true

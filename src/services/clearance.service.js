@@ -82,25 +82,58 @@ class ClearanceService {
       });
 
       const agentPayments = Array.from(paymentMap.values());
-      const openingBalance = Number(ag.openingBalance) || 0;
+      const openingBalance = Math.max(0, Number(ag.openingBalance) || 0);
+      const openingType = String(ag.openingType || 'PAYABLE').toUpperCase() === 'RECEIVABLE' ? 'RECEIVABLE' : 'PAYABLE';
+      const signedOpening = openingType === 'RECEIVABLE' ? -openingBalance : openingBalance;
       const billsTotal = bills.reduce((s, b) => s + (Number(b.grandTotal) || 0), 0);
-      const totalGrand = openingBalance + billsTotal;
-      const totalPaid = agentPayments.reduce((s, p) => s + (Number(p.amount) || 0), 0);
-      const totalRemaining = totalGrand - totalPaid;
+      const payableBillsTotal = bills
+        .filter(b => String(b.billType || 'PAYABLE').toUpperCase() !== 'RECEIVABLE')
+        .reduce((s, b) => s + (Number(b.grandTotal) || 0), 0);
+      const receivableBillsTotal = bills
+        .filter(b => String(b.billType || 'PAYABLE').toUpperCase() === 'RECEIVABLE')
+        .reduce((s, b) => s + (Number(b.grandTotal) || 0), 0);
+      const signedBillsTotal = payableBillsTotal - receivableBillsTotal;
+
+      const totalPaidOut = agentPayments
+        .filter(p => String(p.paymentType || 'PAID').toUpperCase() !== 'RECEIVED')
+        .reduce((s, p) => s + (Number(p.amount) || 0), 0);
+      const totalReceivedIn = agentPayments
+        .filter(p => String(p.paymentType || 'PAID').toUpperCase() === 'RECEIVED')
+        .reduce((s, p) => s + (Number(p.amount) || 0), 0);
+
+      // Net signed balance (> 0: Payable / Dena Hai; < 0: Receivable / Lena Hai; 0: Settled)
+      const netBalance = signedOpening + signedBillsTotal + totalReceivedIn - totalPaidOut;
+      const payableAmount = netBalance > 0 ? netBalance : 0;
+      const receivableAmount = netBalance < 0 ? Math.abs(netBalance) : 0;
+      const balanceDirection = netBalance > 0 ? 'PAYABLE' : netBalance < 0 ? 'RECEIVABLE' : 'SETTLED';
+      const totalGrand = (openingType === 'PAYABLE' ? openingBalance : 0) + payableBillsTotal;
+      const totalReceivableCharges = (openingType === 'RECEIVABLE' ? openingBalance : 0) + receivableBillsTotal;
+      const hasActivity = openingBalance > 0 || billsTotal > 0 || totalPaidOut > 0 || totalReceivedIn > 0;
 
       let status = 'UNPAID';
-      if (totalRemaining <= 0 && totalGrand > 0) status = 'CLEARED';
-      else if (totalPaid > 0) status = 'PARTIAL';
+      if (netBalance === 0 && hasActivity) status = 'CLEARED';
+      else if (netBalance < 0) status = 'RECEIVABLE';
+      else if (totalPaidOut > 0 || totalReceivedIn > 0) status = 'PARTIAL';
 
       return {
         ...ag,
         isAgentKhata: true,
         agentName: ag.name,
         openingBalance,
+        openingType,
         billsTotal,
+        payableBillsTotal,
+        receivableBillsTotal,
+        signedBillsTotal,
         totalGrand,
-        totalPaid,
-        totalRemaining,
+        totalReceivableCharges,
+        totalPaid: totalPaidOut,
+        totalReceived: totalReceivedIn,
+        totalRemaining: netBalance,
+        netBalance,
+        payableAmount,
+        receivableAmount,
+        balanceDirection,
         bills,
         allPayments: agentPayments,
         status
@@ -139,7 +172,9 @@ class ClearanceService {
     }
 
     const openingBalance = Math.max(0, Number(data.openingBalance) || 0);
+    const openingType = String(data.openingType || 'PAYABLE').toUpperCase() === 'RECEIVABLE' ? 'RECEIVABLE' : 'PAYABLE';
     const initialBillAmount = Math.max(0, Number(data.initialBillAmount) || 0);
+    const initialBillType = String(data.initialBillType || data.openingType || 'PAYABLE').toUpperCase() === 'RECEIVABLE' ? 'RECEIVABLE' : 'PAYABLE';
     const initialBillNo = String(data.initialBillNo || '').trim() || `CLR-${Date.now().toString().slice(-4)}`;
     const initialBillDate = String(data.initialBillDate || '').trim() || new Date().toISOString().split('T')[0];
     const initialContainerNo = String(data.initialContainerNo || '').trim() || 'N/A';
@@ -168,6 +203,7 @@ class ClearanceService {
         port: data.port ? String(data.port).trim() : 'AKDP',
         phone: data.phone ? String(data.phone).trim() : null,
         openingBalance,
+        openingType,
         notes: data.notes ? String(data.notes).trim() : null
       }, { transaction: t });
 
@@ -189,6 +225,7 @@ class ClearanceService {
           blNumber: '',
           containerNumber: initialContainerNo,
           billDate: initialBillDate,
+          billType: initialBillType,
           purchaseId: null,
           customDuty: 0,
           shippingLineCharges: 0,
@@ -208,10 +245,10 @@ class ClearanceService {
           totalExpenses: initialBillAmount,
           grandTotal: initialBillAmount,
           paidAmount: 0,
-          remainingAmount: initialBillAmount,
-          paymentStatus: 'Unpaid',
+          remainingAmount: initialBillType === 'RECEIVABLE' ? -initialBillAmount : initialBillAmount,
+          paymentStatus: initialBillType === 'RECEIVABLE' ? 'Receivable' : 'Unpaid',
           contactPhone: agent.phone || '',
-          notes: data.notes ? String(data.notes).trim() : 'Initial Clearance Bill'
+          notes: data.notes ? String(data.notes).trim() : (initialBillType === 'RECEIVABLE' ? 'Initial Receivable Clearance Bill' : 'Initial Clearance Bill')
         }, { transaction: t });
       }
 
@@ -278,6 +315,9 @@ class ClearanceService {
         port: data.port !== undefined ? (data.port ? String(data.port).trim() : null) : agent.port,
         phone: data.phone !== undefined ? (data.phone ? String(data.phone).trim() : null) : agent.phone,
         openingBalance: data.openingBalance !== undefined ? Math.max(0, Number(data.openingBalance) || 0) : agent.openingBalance,
+        openingType: data.openingType !== undefined
+          ? (String(data.openingType).toUpperCase() === 'RECEIVABLE' ? 'RECEIVABLE' : 'PAYABLE')
+          : agent.openingType,
         notes: data.notes !== undefined ? (data.notes ? String(data.notes).trim() : null) : agent.notes
       }, { transaction: t });
 
@@ -366,6 +406,7 @@ class ClearanceService {
       throw ApiError.badRequest('Payment amount must be greater than 0');
     }
 
+    const paymentType = String(data.paymentType || 'PAID').toUpperCase() === 'RECEIVED' ? 'RECEIVED' : 'PAID';
     const paymentId = `CPAY-${Date.now().toString().slice(-4)}${Math.floor(Math.random() * 90 + 10)}`;
     const payment = await ClearancePayment.create({
       id: paymentId,
@@ -374,24 +415,28 @@ class ClearanceService {
       clearingAgent: agent.name,
       date: data.date || new Date().toISOString().split('T')[0],
       amount,
+      paymentType,
       paymentMethod: data.paymentMethod || 'Bank Transfer / Wire',
       refNo: data.refNo ? String(data.refNo).trim() : null,
-      notes: data.notes ? String(data.notes).trim() : 'Direct Khata Adaigi',
+      notes: data.notes ? String(data.notes).trim() : (paymentType === 'RECEIVED' ? 'Payment Received (Wasooli)' : 'Direct Khata Payment'),
       recordedBy: currentUser?.name || 'Admin Khan'
     });
 
+    const dirLabel = paymentType === 'RECEIVED' ? 'Received Rs.' : 'Paid Rs.';
+    const dirPrep = paymentType === 'RECEIVED' ? 'from' : 'to';
+
     AuditService.log({
-      action: 'Clearance Agent Payment Recorded',
+      action: paymentType === 'RECEIVED' ? 'Clearance Payment Received' : 'Clearance Agent Payment Recorded',
       category: 'Import Clearing Khata',
-      details: `Paid Rs. ${amount.toLocaleString()} directly to ${agent.name} Khata`,
+      details: `${dirLabel} ${amount.toLocaleString()} ${dirPrep} ${agent.name} Khata`,
       user: currentUser
     }).catch(() => {});
 
     NotificationService.createNotification({
       type: 'PAYMENT',
       category: 'WASOOLI',
-      title: 'Clearance Payment Paid',
-      message: `Paid Rs. ${amount.toLocaleString()} to ${agent.name} (Khata Adaigi)`,
+      title: paymentType === 'RECEIVED' ? 'Clearance Payment Received' : 'Clearance Payment Paid',
+      message: `${dirLabel} ${amount.toLocaleString()} ${dirPrep} ${agent.name} (Khata)`,
       referenceId: agent.id,
       amount
     }).catch(() => {});
@@ -437,17 +482,25 @@ class ClearanceService {
     );
 
     const grandTotal = totalDutyAmount + totalExpenses;
-    const paidAmount = Number(data.paidAmount) || 0;
-    const remainingAmount = Math.max(0, grandTotal - paidAmount);
+    const billType = String(data.billType || 'PAYABLE').toUpperCase() === 'RECEIVABLE' ? 'RECEIVABLE' : 'PAYABLE';
+    const paidAmount = Math.max(0, Number(data.paidAmount) || 0);
+    const remainingAmount = billType === 'RECEIVABLE'
+      ? paidAmount - grandTotal
+      : grandTotal - paidAmount;
 
-    let paymentStatus = 'Unpaid';
-    if (remainingAmount <= 0 && grandTotal > 0) {
+    let paymentStatus = billType === 'RECEIVABLE' ? 'Receivable' : 'Unpaid';
+    if (remainingAmount === 0 && (grandTotal > 0 || paidAmount > 0)) {
       paymentStatus = 'Paid';
-    } else if (paidAmount > 0) {
-      paymentStatus = 'Partial';
+    } else if (billType === 'RECEIVABLE') {
+      if (remainingAmount > 0) paymentStatus = 'Payable';
+      else if (paidAmount > 0) paymentStatus = 'Partial';
+    } else {
+      if (remainingAmount < 0) paymentStatus = 'Advance';
+      else if (paidAmount > 0) paymentStatus = 'Partial';
     }
 
     return {
+      billType,
       customDuty,
       shippingLineCharges,
       portPayment,
@@ -511,8 +564,9 @@ class ClearanceService {
       notes: (data.notes || '').trim()
     });
 
-    // If initial paid amount was provided, record initial payment in payments ledger
+    // If initial paid/received amount was provided, record initial entry in payments ledger
     if (computed.paidAmount > 0) {
+      const initPayType = computed.billType === 'RECEIVABLE' ? 'RECEIVED' : 'PAID';
       try {
         await ClearancePayment.create({
           id: `CPAY-${Date.now().toString().slice(-4)}${Math.floor(Math.random() * 90 + 10)}`,
@@ -521,9 +575,10 @@ class ClearanceService {
           clearingAgent: clearance.clearingAgent,
           date: clearance.billDate,
           amount: computed.paidAmount,
+          paymentType: initPayType,
           paymentMethod: 'Bank Transfer / Initial Advance',
           refNo: `ADV-${clearance.invoiceNo}`,
-          notes: 'Initial clearing advance payment',
+          notes: initPayType === 'RECEIVED' ? 'Initial clearing recovery / received' : 'Initial clearing advance payment',
           recordedBy: currentUser?.name || 'Admin Khan'
         });
       } catch (err) {
@@ -607,7 +662,50 @@ class ClearanceService {
   }
 
   /**
-   * Record a payment (Adaigi) against a Container Clearance Bill
+   * Shared helper: recalculate a Clearance Bill's paidAmount, remainingAmount, and paymentStatus
+   */
+  static async recalculateBillFromPayments(clearanceId) {
+    const clearance = await ContainerClearance.findByPk(clearanceId);
+    if (!clearance) return null;
+
+    const allPayments = await ClearancePayment.findAll({ where: { clearanceId } });
+    const paidOut = allPayments
+      .filter(p => String(p.paymentType || 'PAID').toUpperCase() !== 'RECEIVED')
+      .reduce((s, p) => s + (Number(p.amount) || 0), 0);
+    const receivedIn = allPayments
+      .filter(p => String(p.paymentType || 'PAID').toUpperCase() === 'RECEIVED')
+      .reduce((s, p) => s + (Number(p.amount) || 0), 0);
+
+    const billType = String(clearance.billType || 'PAYABLE').toUpperCase() === 'RECEIVABLE' ? 'RECEIVABLE' : 'PAYABLE';
+    const netSettled = billType === 'RECEIVABLE' ? (receivedIn - paidOut) : (paidOut - receivedIn);
+    const grandTotal = Number(clearance.grandTotal) || 0;
+    const signedBillBase = billType === 'RECEIVABLE' ? -grandTotal : grandTotal;
+    const remainingAmount = signedBillBase + receivedIn - paidOut;
+
+    let paymentStatus;
+    if (remainingAmount === 0 && (grandTotal > 0 || paidOut > 0 || receivedIn > 0)) {
+      paymentStatus = 'Paid';
+    } else if (billType === 'RECEIVABLE') {
+      if (remainingAmount > 0) paymentStatus = 'Payable';
+      else if (netSettled > 0) paymentStatus = 'Partial';
+      else paymentStatus = 'Receivable';
+    } else {
+      if (remainingAmount < 0) paymentStatus = 'Advance';
+      else if (netSettled > 0) paymentStatus = 'Partial';
+      else paymentStatus = 'Unpaid';
+    }
+
+    await clearance.update({
+      paidAmount: Math.max(0, netSettled),
+      remainingAmount,
+      paymentStatus
+    });
+
+    return { clearance, paidOut, receivedIn, netPaid: netSettled, remainingAmount, paymentStatus };
+  }
+
+  /**
+   * Record a payment (Paid Out or Received In) against a Container Clearance Bill
    */
   static async recordPayment(clearanceId, data, currentUser) {
     const clearance = await ContainerClearance.findByPk(clearanceId);
@@ -618,6 +716,7 @@ class ClearanceService {
       throw ApiError.badRequest('Payment amount must be greater than 0');
     }
 
+    const paymentType = String(data.paymentType || 'PAID').toUpperCase() === 'RECEIVED' ? 'RECEIVED' : 'PAID';
     const paymentId = `CPAY-${Date.now().toString().slice(-4)}${Math.floor(Math.random() * 90 + 10)}`;
 
     const payment = await ClearancePayment.create({
@@ -627,43 +726,36 @@ class ClearanceService {
       clearingAgent: clearance.clearingAgent,
       date: data.date || new Date().toISOString().split('T')[0],
       amount,
+      paymentType,
       paymentMethod: data.paymentMethod || 'Bank Transfer / Wire',
       refNo: data.refNo ? String(data.refNo).trim() : null,
       notes: data.notes ? String(data.notes).trim() : null,
       recordedBy: currentUser?.name || 'Admin Khan'
     });
 
-    // Recalculate total payments made for this clearance
-    const allPayments = await ClearancePayment.findAll({ where: { clearanceId } });
-    const totalPaid = allPayments.reduce((s, p) => s + (Number(p.amount) || 0), 0);
-    const grandTotal = Number(clearance.grandTotal) || 0;
-    const remainingAmount = Math.max(0, grandTotal - totalPaid);
-    const paymentStatus = remainingAmount <= 0 ? 'Paid' : (totalPaid > 0 ? 'Partial' : 'Unpaid');
+    const recalc = await this.recalculateBillFromPayments(clearanceId);
+    const remainingAmount = recalc?.remainingAmount ?? 0;
 
-    await clearance.update({
-      paidAmount: totalPaid,
-      remainingAmount,
-      paymentStatus
-    });
+    const verb = paymentType === 'RECEIVED' ? 'Received Rs.' : 'Paid Rs.';
+    const prep = paymentType === 'RECEIVED' ? 'from' : 'to';
 
     AuditService.log({
-      action: 'Clearance Payment Recorded',
+      action: paymentType === 'RECEIVED' ? 'Clearance Payment Received' : 'Clearance Payment Recorded',
       category: 'Import Clearing Khata',
-      details: `Paid Rs. ${amount.toLocaleString()} to ${clearance.clearingAgent} for Bill #${clearance.invoiceNo} (Container: ${clearance.containerNumber})`,
-      impact: `New Baqaya: Rs. ${remainingAmount.toLocaleString()}`,
+      details: `${verb} ${amount.toLocaleString()} ${prep} ${clearance.clearingAgent} for Bill #${clearance.invoiceNo} (Container: ${clearance.containerNumber})`,
+      impact: `New Balance: Rs. ${remainingAmount.toLocaleString()}`,
       user: currentUser
     }).catch(() => {});
 
     NotificationService.createNotification({
       type: 'PAYMENT',
       category: 'WASOOLI',
-      title: 'Clearance Payment Paid',
-      message: `Paid Rs. ${amount.toLocaleString()} to ${clearance.clearingAgent} against Inv #${clearance.invoiceNo}. Remaining Due: Rs. ${remainingAmount.toLocaleString()}`,
+      title: paymentType === 'RECEIVED' ? 'Clearance Payment Received' : 'Clearance Payment Paid',
+      message: `${verb} ${amount.toLocaleString()} ${prep} ${clearance.clearingAgent} against Inv #${clearance.invoiceNo}.`,
       referenceId: clearance.id,
       amount
     }).catch(() => {});
 
-    // Return updated clearance with payments
     const updated = await this.getClearanceById(clearanceId);
     return { payment, clearance: updated };
   }
@@ -696,17 +788,7 @@ class ClearanceService {
 
     // Recalculate totals
     if (clearance && clearanceId) {
-      const allPayments = await ClearancePayment.findAll({ where: { clearanceId } });
-      const totalPaid = allPayments.reduce((s, p) => s + (Number(p.amount) || 0), 0);
-      const grandTotal = Number(clearance.grandTotal) || 0;
-      const remainingAmount = Math.max(0, grandTotal - totalPaid);
-      const paymentStatus = remainingAmount <= 0 ? 'Paid' : (totalPaid > 0 ? 'Partial' : 'Unpaid');
-
-      await clearance.update({
-        paidAmount: totalPaid,
-        remainingAmount,
-        paymentStatus
-      });
+      await this.recalculateBillFromPayments(clearanceId);
     }
 
     AuditService.log({
@@ -734,6 +816,9 @@ class ClearanceService {
 
     await payment.update({
       amount: newAmount,
+      paymentType: data.paymentType !== undefined
+        ? (String(data.paymentType).toUpperCase() === 'RECEIVED' ? 'RECEIVED' : 'PAID')
+        : payment.paymentType,
       date: data.date || payment.date,
       paymentMethod: data.paymentMethod || payment.paymentMethod,
       refNo: data.refNo !== undefined ? data.refNo : payment.refNo,
@@ -742,17 +827,7 @@ class ClearanceService {
 
     // Recalculate totals
     if (clearance && clearanceId) {
-      const allPayments = await ClearancePayment.findAll({ where: { clearanceId } });
-      const totalPaid = allPayments.reduce((s, p) => s + (Number(p.amount) || 0), 0);
-      const grandTotal = Number(clearance.grandTotal) || 0;
-      const remainingAmount = Math.max(0, grandTotal - totalPaid);
-      const paymentStatus = remainingAmount <= 0 && grandTotal > 0 ? 'Paid' : (totalPaid > 0 ? 'Partial' : 'Unpaid');
-
-      await clearance.update({
-        paidAmount: totalPaid,
-        remainingAmount,
-        paymentStatus
-      });
+      await this.recalculateBillFromPayments(clearanceId);
     }
 
     AuditService.log({
@@ -773,17 +848,24 @@ class ClearanceService {
     const clearance = await ContainerClearance.findByPk(id);
     if (!clearance) throw ApiError.notFound(`Clearance bill "${id}" not found`);
 
-    const computed = this.computeTotals(data);
+    const billType = data.billType !== undefined
+      ? (String(data.billType).toUpperCase() === 'RECEIVABLE' ? 'RECEIVABLE' : 'PAYABLE')
+      : (String(clearance.billType || 'PAYABLE').toUpperCase() === 'RECEIVABLE' ? 'RECEIVABLE' : 'PAYABLE');
+    const computed = this.computeTotals({ ...data, billType });
 
-    // Target paid amount entered by the user
+    // Target settled amount entered by the user
     const targetPaidAmount = data.paidAmount !== undefined 
       ? Math.max(0, Number(data.paidAmount) || 0) 
       : (Number(clearance.paidAmount) || 0);
 
-    const remainingAmount = Math.max(0, computed.grandTotal - targetPaidAmount);
-    const paymentStatus = remainingAmount <= 0 && computed.grandTotal > 0 
-      ? 'Paid' 
-      : (targetPaidAmount > 0 ? 'Partial' : 'Unpaid');
+    const remainingAmount = billType === 'RECEIVABLE'
+      ? targetPaidAmount - computed.grandTotal
+      : computed.grandTotal - targetPaidAmount;
+    const paymentStatus = remainingAmount === 0 && (computed.grandTotal > 0 || targetPaidAmount > 0)
+      ? 'Paid'
+      : billType === 'RECEIVABLE'
+        ? (remainingAmount > 0 ? 'Payable' : targetPaidAmount > 0 ? 'Partial' : 'Receivable')
+        : (remainingAmount < 0 ? 'Advance' : targetPaidAmount > 0 ? 'Partial' : 'Unpaid');
 
     const currentAgent = data.clearingAgent ? String(data.clearingAgent).trim() : clearance.clearingAgent;
     const billDate = data.billDate || clearance.billDate;
@@ -810,26 +892,38 @@ class ClearanceService {
           clearingAgent: currentAgent,
           date: billDate,
           amount: targetPaidAmount,
+          paymentType: billType === 'RECEIVABLE' ? 'RECEIVED' : 'PAID',
           paymentMethod: 'Bank Transfer / Initial Advance',
           refNo: `ADV-${data.invoiceNo ? String(data.invoiceNo).trim() : clearance.invoiceNo}`,
-          notes: 'Initial clearing advance payment',
+          notes: billType === 'RECEIVABLE' ? 'Initial clearing recovery / received' : 'Initial clearing advance payment',
           recordedBy: currentUser?.name || 'Admin Khan'
         });
       }
     } else if (existingPayments.length === 1) {
       if (targetPaidAmount > 0) {
+        const syncedType = existingPayments[0].refNo?.startsWith('ADV-')
+          ? (billType === 'RECEIVABLE' ? 'RECEIVED' : 'PAID')
+          : existingPayments[0].paymentType;
         await existingPayments[0].update({
           amount: targetPaidAmount,
+          paymentType: syncedType,
           clearingAgent: currentAgent,
+          agentId: nextAgentId,
           date: billDate
         });
       } else {
         await existingPayments[0].destroy();
       }
     } else {
-      // Multiple payment installments in ledger
-      const ledgerPaid = existingPayments.reduce((s, p) => s + (Number(p.amount) || 0), 0);
-      const delta = targetPaidAmount - ledgerPaid;
+      // Multiple payment installments in ledger — preserve signed net settled balance
+      const paidOut = existingPayments
+        .filter(p => String(p.paymentType || 'PAID').toUpperCase() !== 'RECEIVED')
+        .reduce((s, p) => s + (Number(p.amount) || 0), 0);
+      const receivedIn = existingPayments
+        .filter(p => String(p.paymentType || 'PAID').toUpperCase() === 'RECEIVED')
+        .reduce((s, p) => s + (Number(p.amount) || 0), 0);
+      const ledgerSettled = billType === 'RECEIVABLE' ? (receivedIn - paidOut) : (paidOut - receivedIn);
+      const delta = data.paidAmount !== undefined ? (targetPaidAmount - ledgerSettled) : 0;
 
       // Keep clearingAgent in sync across all payments
       if (currentAgent !== clearance.clearingAgent || nextAgentId !== clearance.agentId) {
@@ -840,7 +934,9 @@ class ClearanceService {
       }
 
       if (delta !== 0) {
-        const advPayment = existingPayments.find(p => p.refNo?.startsWith('ADV-')) || existingPayments[0];
+        const targetType = billType === 'RECEIVABLE' ? 'RECEIVED' : 'PAID';
+        const advPayment = existingPayments.find(p => p.refNo?.startsWith('ADV-') && p.paymentType === targetType)
+          || existingPayments.find(p => p.paymentType === targetType);
         if (advPayment && (Number(advPayment.amount) + delta) >= 0) {
           await advPayment.update({
             amount: Number(advPayment.amount) + delta,
@@ -850,9 +946,11 @@ class ClearanceService {
           await ClearancePayment.create({
             id: `CPAY-${Date.now().toString().slice(-4)}${Math.floor(Math.random() * 90 + 10)}`,
             clearanceId: id,
+            agentId: nextAgentId,
             clearingAgent: currentAgent,
             date: billDate,
             amount: delta,
+            paymentType: targetType,
             paymentMethod: 'Bank Transfer / Adjustment',
             refNo: `ADJ-${data.invoiceNo ? String(data.invoiceNo).trim() : clearance.invoiceNo}`,
             notes: 'Payment adjustment on bill edit',
@@ -893,6 +991,10 @@ class ClearanceService {
       contactPhone: data.contactPhone !== undefined ? String(data.contactPhone).trim() : clearance.contactPhone,
       notes: data.notes !== undefined ? String(data.notes).trim() : clearance.notes
     });
+
+    if (existingPayments.length > 0) {
+      await this.recalculateBillFromPayments(id);
+    }
 
     AuditService.log({
       action: 'Container Clearance Bill Updated',

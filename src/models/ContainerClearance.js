@@ -77,6 +77,11 @@ const ContainerClearance = sequelize.define('ContainerClearance', {
     type: DataTypes.DATEONLY,
     allowNull: false
   },
+  billType: {
+    type: DataTypes.STRING(20),
+    allowNull: false,
+    defaultValue: 'PAYABLE' // 'PAYABLE' (Dena) | 'RECEIVABLE' (Lena)
+  },
   purchaseId: {
     type: DataTypes.STRING(50),
     allowNull: true,

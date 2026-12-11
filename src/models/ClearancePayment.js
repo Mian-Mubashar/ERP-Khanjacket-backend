@@ -28,6 +28,11 @@ const ClearancePayment = sequelize.define('ClearancePayment', {
     type: DataTypes.DECIMAL(14, 2),
     allowNull: false
   },
+  paymentType: {
+    type: DataTypes.STRING(20),
+    allowNull: false,
+    defaultValue: 'PAID' // 'PAID' (Humne Diya) | 'RECEIVED' (Humein Mila)
+  },
   paymentMethod: {
     type: DataTypes.STRING(100),
     defaultValue: 'Bank Transfer / Wire'
