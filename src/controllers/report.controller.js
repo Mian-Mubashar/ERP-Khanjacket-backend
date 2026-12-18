@@ -5,11 +5,13 @@ const ApiResponse = require('../utils/apiResponse');
 class ReportController {
   static async getDashboardMetrics(req, res, next) {
     try {
-      const articles = await Article.findAll();
-      const suppliers = await Supplier.findAll();
-      const customers = await CustomerService.listCustomers({});
-      const purchases = await Purchase.findAll();
-      const outwardList = await Outward.findAll();
+      const [articles, suppliers, customers, purchases, outwardList] = await Promise.all([
+        Article.findAll({ raw: true }),
+        Supplier.findAll({ raw: true }),
+        CustomerService.listCustomers({}),
+        Purchase.findAll({ raw: true }),
+        Outward.findAll({ raw: true })
+      ]);
 
       // Calculations
       const totalStockPcs = articles.reduce((sum, a) => sum + (Number(a.currentStock) || 0), 0);
