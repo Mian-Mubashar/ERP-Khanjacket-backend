@@ -10,8 +10,8 @@ class AuditController {
         res,
         result.logs,
         result.total,
-        page || 1,
-        limit || 50,
+        result.page,
+        result.limit,
         'Audit logs retrieved'
       );
     } catch (error) {

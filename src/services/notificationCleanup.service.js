@@ -1,5 +1,6 @@
 const { Op } = require('sequelize');
 const { Notification, sequelize } = require('../models');
+const AuditService = require('./audit.service');
 const logger = require('../utils/logger');
 
 class NotificationCleanupService {
@@ -65,6 +66,18 @@ class NotificationCleanupService {
   }
 
   /**
+   * Executes both notification and audit log retention cleanups
+   */
+  static async runRetentionSweep() {
+    await NotificationCleanupService.cleanupExpiredNotifications(10).catch(err => {
+      logger.error('[Notification Retention Error]:', err.message);
+    });
+    await AuditService.cleanupOldLogs(15, 200).catch(err => {
+      logger.error('[Audit Retention Error]:', err.message);
+    });
+  }
+
+  /**
    * Initializes background scheduler for recurring cleanup
    * - Runs 5 seconds after server boot
    * - Runs automatically every 12 hours
@@ -72,20 +85,16 @@ class NotificationCleanupService {
   static initScheduler() {
     // 1. Initial boot sweep (5 seconds after server start)
     setTimeout(() => {
-      NotificationCleanupService.cleanupExpiredNotifications(10).catch(err => {
-        logger.error('[Retention Cleanup Boot Error]:', err.message);
-      });
+      NotificationCleanupService.runRetentionSweep();
     }, 5000);
 
     // 2. Scheduled Recurring sweep (Every 12 hours)
     const INTERVAL_12_HOURS = 12 * 60 * 60 * 1000;
     setInterval(() => {
-      NotificationCleanupService.cleanupExpiredNotifications(10).catch(err => {
-        logger.error('[Retention Cleanup Recurring Error]:', err.message);
-      });
+      NotificationCleanupService.runRetentionSweep();
     }, INTERVAL_12_HOURS);
 
-    logger.info('🚀 [Retention Scheduler] 10-day notification auto-cleanup background service running.');
+    logger.info('🚀 [Retention Scheduler] 10-day notification & 15-day/200-cap audit auto-cleanup active.');
   }
 }
 

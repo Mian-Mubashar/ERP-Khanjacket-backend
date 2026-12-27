@@ -1,4 +1,6 @@
+const { Op } = require('sequelize');
 const { AuditLog } = require('../models');
+const logger = require('../utils/logger');
 
 class AuditService {
   /**
@@ -33,35 +35,86 @@ class AuditService {
     }
   }
 
-  static async getLogs({ page = 1, limit = 50, category, search }) {
-    const { Op } = require('sequelize');
-    const where = {};
+  /**
+   * Retrieve paginated audit logs with combined category & search filtering
+   */
+  static async getLogs({ page = 1, limit = 10, category, search } = {}) {
+    const safePage = Math.max(1, parseInt(page, 10) || 1);
+    const safeLimit = Math.min(Math.max(1, parseInt(limit, 10) || 10), 100);
+    const conditions = [];
 
     if (category && category !== 'ALL') {
-      where[Op.or] = [
-        { category: { [Op.like]: `%${category}%` } },
-        { action: { [Op.like]: `%${category}%` } }
-      ];
+      conditions.push({
+        [Op.or]: [
+          { category: { [Op.like]: `%${category}%` } },
+          { action: { [Op.like]: `%${category}%` } }
+        ]
+      });
     }
 
-    if (search) {
-      where[Op.or] = [
-        { action: { [Op.like]: `%${search}%` } },
-        { details: { [Op.like]: `%${search}%` } },
-        { userName: { [Op.like]: `%${search}%` } },
-        { category: { [Op.like]: `%${search}%` } }
-      ];
+    if (search && String(search).trim()) {
+      const term = String(search).trim();
+      conditions.push({
+        [Op.or]: [
+          { action: { [Op.like]: `%${term}%` } },
+          { details: { [Op.like]: `%${term}%` } },
+          { userName: { [Op.like]: `%${term}%` } },
+          { category: { [Op.like]: `%${term}%` } }
+        ]
+      });
     }
 
-    const offset = (page - 1) * limit;
+    const where = conditions.length > 0 ? { [Op.and]: conditions } : {};
+    const offset = (safePage - 1) * safeLimit;
     const { count, rows } = await AuditLog.findAndCountAll({
       where,
       order: [['createdAt', 'DESC']],
-      limit: Number(limit),
-      offset: Number(offset)
+      limit: safeLimit,
+      offset
     });
 
-    return { total: count, logs: rows };
+    return { total: count, logs: rows, page: safePage, limit: safeLimit };
+  }
+
+  /**
+   * Purge expired audit logs (older than retentionDays) and cap table growth
+   * at maxRetainRows so MySQL stays fast and lightweight.
+   */
+  static async cleanupOldLogs(retentionDays = 15, maxRetainRows = 200) {
+    try {
+      const cutoffDate = new Date(Date.now() - retentionDays * 24 * 60 * 60 * 1000);
+      let deletedByAge = await AuditLog.destroy({
+        where: {
+          createdAt: { [Op.lt]: cutoffDate }
+        }
+      });
+
+      let deletedByCap = 0;
+      const thresholdRow = await AuditLog.findOne({
+        offset: maxRetainRows - 1,
+        order: [['createdAt', 'DESC']],
+        attributes: ['createdAt'],
+        raw: true
+      });
+
+      if (thresholdRow && thresholdRow.createdAt) {
+        deletedByCap = await AuditLog.destroy({
+          where: {
+            createdAt: { [Op.lt]: thresholdRow.createdAt }
+          }
+        });
+      }
+
+      const totalDeleted = deletedByAge + deletedByCap;
+      if (totalDeleted > 0) {
+        logger.info(`[Audit Auto Cleanup] Purged ${totalDeleted} old audit log(s) (Retention: ${retentionDays}d, Cap: ${maxRetainRows}).`);
+      }
+
+      return { success: true, deletedCount: totalDeleted };
+    } catch (error) {
+      logger.error(`[Audit Cleanup Error]: ${error.message}`);
+      return { success: false, deletedCount: 0, error: error.message };
+    }
   }
 }
 
