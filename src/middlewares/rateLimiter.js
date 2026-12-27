@@ -1,4 +1,4 @@
-const rateLimit = require('express-rate-limit');
+const { rateLimit } = require('express-rate-limit');
 const config = require('../config/env');
 const ApiError = require('../utils/apiError');
 
