@@ -1,7 +1,7 @@
 const jwt = require('jsonwebtoken');
 const config = require('../config/env');
 const ApiError = require('../utils/apiError');
-const { User, Role, Permission } = require('../models');
+const { sequelize, User, Role, Permission, DevicePushToken } = require('../models');
 const AuditService = require('./audit.service');
 
 class AuthService {
@@ -302,6 +302,92 @@ class AuthService {
       avatar: user.avatar,
       permissions
     };
+  }
+
+  /**
+   * Shared transactional self-account deletion helper.
+   * Removes user account and associated push tokens while preserving central business ledger records.
+   */
+  static async _performAccountDeletion(user, { requirePassword = false, password = null, actingUser = null } = {}) {
+    if (!user) {
+      throw ApiError.notFound('User account not found');
+    }
+
+    const hasPasswordInput = typeof password === 'string' && password.length > 0;
+    if (requirePassword || hasPasswordInput) {
+      if (!hasPasswordInput) {
+        throw ApiError.badRequest('Password confirmation is required to delete your account.');
+      }
+      const isMatch = await user.comparePassword(password);
+      if (!isMatch) {
+        throw ApiError.unauthorized('Incorrect password. Account deletion cancelled.');
+      }
+    }
+
+    const deletedUserId = user.id;
+    const deletedRole = user.role?.name || 'User';
+
+    await sequelize.transaction(async (transaction) => {
+      await DevicePushToken.destroy({
+        where: { userId: String(deletedUserId) },
+        transaction
+      });
+
+      await user.destroy({ transaction });
+    });
+
+    await AuditService.log({
+      action: 'User Account Deleted',
+      category: 'Security & Access',
+      details: `User account #${deletedUserId} (${deletedRole}) permanently deleted by account holder`,
+      impact: 'User credentials and push tokens removed',
+      user: actingUser || { id: deletedUserId, name: `User #${deletedUserId}`, role: deletedRole }
+    });
+
+    return {
+      deleted: true,
+      deletedUserId
+    };
+  }
+
+  /**
+   * Permanently delete the currently authenticated user's account
+   */
+  static async deleteAccount(userId, password = null, currentUser = null) {
+    const user = await User.findByPk(userId, {
+      include: [{ model: Role, as: 'role', attributes: ['id', 'name'] }]
+    });
+
+    if (!user) {
+      throw ApiError.notFound('User account not found');
+    }
+
+    return this._performAccountDeletion(user, {
+      requirePassword: false,
+      password,
+      actingUser: currentUser
+    });
+  }
+
+  /**
+   * Permanently delete a user account using email + password credentials (for public web deletion page)
+   */
+  static async deleteAccountByCredentials(email, password) {
+    const normalizedEmail = String(email || '').toLowerCase().trim();
+    const user = await User.findOne({
+      where: { email: normalizedEmail },
+      include: [{ model: Role, as: 'role', attributes: ['id', 'name'] }]
+    });
+
+    if (!user) {
+      throw ApiError.unauthorized('Invalid email or password');
+    }
+
+    return this._performAccountDeletion(user, {
+      requirePassword: true,
+      password,
+      actingUser: { id: user.id, name: `User #${user.id}`, role: user.role?.name || 'User' }
+    });
   }
 }
 

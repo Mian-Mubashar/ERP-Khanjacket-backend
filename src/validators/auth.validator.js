@@ -35,9 +35,29 @@ const updateProfileSchema = {
   })
 };
 
+const deleteAccountSchema = {
+  body: Joi.object({
+    password: Joi.string().allow('', null).optional()
+  }).optional().default({})
+};
+
+const publicDeleteAccountSchema = {
+  body: Joi.object({
+    email: Joi.string().email().required().messages({
+      'string.email': 'Valid email is required',
+      'any.required': 'Email is required'
+    }),
+    password: Joi.string().required().messages({
+      'any.required': 'Password is required'
+    })
+  })
+};
+
 module.exports = {
   loginSchema,
   registerSchema,
   switchRoleSchema,
-  updateProfileSchema
+  updateProfileSchema,
+  deleteAccountSchema,
+  publicDeleteAccountSchema
 };

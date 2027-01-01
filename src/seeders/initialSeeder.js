@@ -96,10 +96,15 @@ const seedDatabase = async () => {
       }
     ];
 
+    const existingUserCount = await User.count();
+
     for (const u of defaultUsers) {
       const existing = await User.findOne({ where: { email: u.email } });
       if (!existing) {
-        await User.create(u);
+        // Only recreate default accounts on an empty database so intentionally deleted accounts stay deleted
+        if (existingUserCount === 0) {
+          await User.create(u);
+        }
       } else {
         let needsUpdate = false;
         if (existing.roleId !== u.roleId) {

@@ -49,6 +49,26 @@ class AuthController {
       next(error);
     }
   }
+
+  static async deleteAccount(req, res, next) {
+    try {
+      const password = req.body?.password || null;
+      const result = await AuthService.deleteAccount(req.user.id, password, req.user);
+      return ApiResponse.success(res, result, 'Your account has been permanently deleted');
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async publicDeleteAccount(req, res, next) {
+    try {
+      const { email, password } = req.body;
+      const result = await AuthService.deleteAccountByCredentials(email, password);
+      return ApiResponse.success(res, result, 'Your account has been permanently deleted');
+    } catch (error) {
+      next(error);
+    }
+  }
 }
 
 module.exports = AuthController;
