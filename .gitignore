@@ -27,6 +27,7 @@ serviceAccountKey.json
 # ------------------------------------------------------------------------------
 data/*.sqlite
 data/*.sqlite-journal
+data/apple-review-demo.json
 *.sqlite
 *.sqlite3
 *.db

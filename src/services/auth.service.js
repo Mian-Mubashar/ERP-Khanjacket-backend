@@ -3,6 +3,7 @@ const config = require('../config/env');
 const ApiError = require('../utils/apiError');
 const { sequelize, User, Role, Permission, DevicePushToken } = require('../models');
 const AuditService = require('./audit.service');
+const { AppleReviewSandboxService } = require('./appleReviewSandbox.service');
 
 class AuthService {
   /**
@@ -326,6 +327,7 @@ class AuthService {
 
     const deletedUserId = user.id;
     const deletedRole = user.role?.name || 'User';
+    const isAppleReviewer = AppleReviewSandboxService.isReviewer(user);
 
     await sequelize.transaction(async (transaction) => {
       await DevicePushToken.destroy({
@@ -335,6 +337,10 @@ class AuthService {
 
       await user.destroy({ transaction });
     });
+
+    if (isAppleReviewer) {
+      AppleReviewSandboxService.removeDemoStore();
+    }
 
     await AuditService.log({
       action: 'User Account Deleted',

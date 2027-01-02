@@ -2,6 +2,7 @@ const jwt = require('jsonwebtoken');
 const config = require('../config/env');
 const ApiError = require('../utils/apiError');
 const { User, Role, Permission } = require('../models');
+const { AppleReviewSandboxService } = require('../services/appleReviewSandbox.service');
 
 /**
  * Authentication Middleware: Verifies JWT token and attaches user with role & permissions
@@ -81,7 +82,7 @@ const authenticate = async (req, res, next) => {
       permissions: permissionNames
     };
 
-    next();
+    return AppleReviewSandboxService.middleware(req, res, next);
   } catch (error) {
     next(error);
   }
